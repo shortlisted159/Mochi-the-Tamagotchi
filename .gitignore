@@ -1,0 +1,15 @@
+# simulator build output
+simulator/sim
+simulator/night
+simulator/gif
+simulator/mochi_impl.cpp
+simulator/mochi_voice.h
+simulator/*.ppm
+simulator/*.raw
+# voice tool models, caches and output
+voice/models/
+voice/tts_*.npz
+voice/out*/
+voice/v2_*/
+__pycache__/
+.DS_Store

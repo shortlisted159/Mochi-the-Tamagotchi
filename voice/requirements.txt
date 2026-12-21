@@ -1,0 +1,5 @@
+kokoro-onnx>=0.4
+pyworld>=0.3.4
+soundfile
+scipy
+numpy

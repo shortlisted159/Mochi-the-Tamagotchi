@@ -1,0 +1,94 @@
+# Mochi
+
+A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi has big expressive eyes, talks in a baby-robot voice, understands spoken commands (offline, on the cube itself), takes baths, eats snacks, dances, plays internet radio with its headphones on, and keeps your timers, alarms, to-dos and birthdays. A phone app on your home Wi-Fi lets you look after it from your phone.
+
+| Bath time | Snack time | Music time |
+| :---: | :---: | :---: |
+| ![Bath time](media/bath-time.gif) | ![Snack time](media/snack-time.gif) | ![Music time](media/music-time.gif) |
+
+## What Mochi does
+
+**On the cube**
+- Stroke the screen for love and a purr. Tap to boop (3+ taps make it giggle, 7+ and it says "hey, stop poking me!").
+- Shake it and it gets dizzy. Tilt it and the eyes slide.
+- Hold a finger on the screen for 1 second to open the menu: needs (hunger, energy, happy, clean), volume, brightness, Feed, Clean, Nap, Play, Clock, To-do, Focus, Talk.
+- Dark room or late night: it falls asleep. Left alone for a while: a calm clock face.
+- Feed it for a snack scene (rice ball or cookie, with bites and crumbs). Clean it for a bath scene (shower, bubbles, a shake).
+- Play: rock-paper-scissors, a reflex game, a magic 8-ball, and Music (internet radio with headphones and a little dance).
+- Timers, a 25 + 5 focus timer, a daily alarm, water and stretch reminders, birthday reminders.
+- Nearly 30 emotions, from happy and shy to smug, dizzy and crying.
+
+**Voice commands** (hold your hand in front of Mochi's chin, or menu > Talk, and wait for "yes?")
+
+| Say | Mochi |
+| --- | --- |
+| "time to eat", "have a snack" | snack scene |
+| "take a bath", "bath time" | bath scene |
+| "go to sleep", "good night" / "wake up", "good morning" | sleeps / wakes |
+| "play music", "next song", "stop the music" | radio |
+| "dance", "show me your moves" | dances |
+| "what time is it", "how is the weather" | clock, weather |
+| "set a timer for ten minutes" (1, 3, 5, 10, 15, 20, 30), "cancel the timer" | timer |
+| "start focus", "help me focus" | 25-minute focus timer |
+| "play a game", "rock paper scissors", "magic eight ball", "reflex game" | games |
+| "show my list" | to-do list |
+| "love you", "good job", "you are cute", "how are you", "hello mochi" | chats back |
+| "wink at me", "tickle tickle" | wink, giggles |
+| "volume up", "be quiet", "never mind" | volume, cancel |
+
+Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs entirely on the cube: no internet, no account, nothing sent anywhere. Speak clearly from about an arm's length away.
+
+**Phone app**: with Mochi on your Wi-Fi, open `http://mochi.local` (or the address shown at the top of Mochi's menu) on a phone on the same network. Feed, clean, nap, play, music, emotions, timers, alarm, reminders, to-dos, birthdays, eye colour and shape, and sending Mochi a message.
+
+## Folders
+
+| Folder | What is in it |
+| --- | --- |
+| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its voice clips (`mochi_voice.h`), the radio audio output, and `partitions.csv` |
+| `firmware/mochi_ears_setup/` | A one-time sketch that puts the speech models on the cube |
+| `voice/` | How Mochi's voice was made: neural text-to-speech reshaped into a baby-robot voice |
+| `simulator/` | A desktop simulator that runs the firmware without the cube, with scripted checks |
+| `extras/mochi-sound-board.html` | A page that plays every Mochi sound, to listen to them all |
+| `media/` | GIFs and screenshots from the simulator |
+
+## Put Mochi on the cube
+
+You need an M5Stack CoreS3 or CoreS3 Lite and a USB-C cable. No soldering.
+
+1. **Arduino IDE 2** (tested with 2.3.11). In **Settings**, add this to *Additional boards manager URLs*:
+   `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
+2. **Boards Manager**: install **esp32 by Espressif Systems** (tested with 3.3.12).
+3. **Library Manager**: install **M5Unified** (pulls in **M5GFX**; tested with 0.3.1) and **ESP8266Audio by Earle F. Philhower** (tested with 2.4.3).
+4. **Tools > Board > esp32 > M5CoreS3**, and pick the cube's port under **Tools > Port**.
+5. **Once only, the speech models** ("Mochi's ears"): open `firmware/mochi_ears_setup`, set **Tools > Partition Scheme > ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)**, and upload. The screen says "Mochi's ears are ready!". You never need this again unless the cube's flash is fully erased.
+6. **Mochi**: open `firmware/mochi/mochi.ino`, set **Tools > Partition Scheme > Custom** (it uses `partitions.csv` next to the sketch), and upload. Keep "Custom" for every later upload.
+
+**Your settings** are at the top of `mochi.ino`:
+- `WIFI_NAME`, `WIFI_PASS`: your Wi-Fi (Mochi remembers it after the first time, so you can blank them out again). The ESP32-S3 only sees 2.4 GHz Wi-Fi.
+- `TIMEZONE`, `WEATHER_LAT`, `WEATHER_LON`: your time zone and city, for the clock and weather.
+- `S`: face size.
+- `STATIONS`: radio stations (any `http://` MP3 stream).
+
+Do not commit your Wi-Fi password if you fork this repo.
+
+## Simulator
+
+```
+cd simulator
+make          # builds the firmware against stand-in libraries and runs the checks
+make night    # an overnight run: sleep, alarm, reminders
+```
+
+It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, and the voice-command flow.
+
+## Voice
+
+See [`voice/README.md`](voice/README.md). In short: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) speaks each line, the [WORLD vocoder](https://github.com/mmorise/World) (via `pyworld`) makes it smaller, rounder and bouncier, and the result is stored in the firmware as 16 kHz 8-bit mu-law clips.
+
+## Credits
+
+- [M5Unified and M5GFX](https://github.com/m5stack/M5Unified) by M5Stack (MIT). `firmware/mochi/AudioOutputM5Speaker.h` is copied from the M5Unified examples, with its license.
+- [ESP8266Audio](https://github.com/earlephilhower/ESP8266Audio) by Earle F. Philhower (GPL-3.0), installed from the Library Manager, not included here.
+- [ESP-SR](https://github.com/espressif/esp-sr) and the [Arduino core for ESP32](https://github.com/espressif/arduino-esp32) by Espressif.
+- Mochi's voice was generated with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) through [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx), and reshaped with [WORLD](https://github.com/mmorise/World).
+- Radio streams by [SomaFM](https://somafm.com), [Radio Paradise](https://radioparadise.com), [181.fm](https://181.fm) and [FIP](https://www.radiofrance.fr/fip). Weather from [Open-Meteo](https://open-meteo.com).

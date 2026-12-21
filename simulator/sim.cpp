@@ -1,0 +1,162 @@
+#include "mochi_impl.cpp"
+#include <cstdio>
+uint16_t FB[240][320];
+namespace fonts { F FreeSerifBold12pt7b{17}, FreeSerifBold9pt7b{13}, Font2{15}, FreeSerif12pt7b{17}, FreeSerifBold18pt7b{25}, FreeSerifBold24pt7b{33}, Font0{8}; }
+int SIM_SR_MODE=0, SIM_SR_PAUSED=1; bool SIM_PWR=false; std::vector<int16_t> SIM_AUDIO; int SIM_PLAYS=0;
+int SIM_PROX=10, SIM_LIGHT=300; float SIM_G=1.0f;
+m5::rtc_datetime_t SIM_RTC = {{2026,12,21,0},{14,30,0}};
+Ser Serial; m5::touch_detail_t SIM_T; M5_ M5; WiFi_ WiFi; MDNS_ MDNS;
+static uint32_t g_ms=0;
+uint32_t millis(){return g_ms++;} /* time moves on every call, like real hardware */ void delay(uint32_t ms){g_ms+=ms;} long random(long a,long b){return a+rand()%(b-a);} void randomSeed(uint32_t){} uint32_t esp_random(){return 1;}
+// unused network stubs
+int SIM_WIFI=0; int WiFi_::status(){return SIM_WIFI?WL_CONNECTED:0;} void WiFi_::mode(int){} void WiFi_::begin(const char*,const char*){} IP WiFi_::localIP(){return {};} String IP::toString(){return "";}
+void WebServer::on(const char*,std::function<void()>){} void WebServer::onNotFound(std::function<void()>){} void WebServer::begin(){} void WebServer::handleClient(){}
+String WebServer::arg(const char*){return "";} bool WebServer::hasArg(const char*){return false;} void WebServer::send(int,const char*,const String&){} void WebServer::send_P(int,const char*,const char*){}
+bool MDNS_::begin(const char*){return true;} void MDNS_::addService(const char*,const char*,int){}
+void HTTPClient::setTimeout(uint16_t){} bool HTTPClient::begin(const String&){return false;} int HTTPClient::GET(){return 0;} String HTTPClient::getString(){return "";} void HTTPClient::end(){}
+void configTzTime(const char*,const char*,const char*){} bool getLocalTime(struct tm*,uint32_t){return false;} int sntp_get_sync_status(){return 0;}
+
+bool wasDown=false;
+void frame(bool down,int x,int y){ SIM_T.pr=down; SIM_T.wp=down&&!wasDown; SIM_T.wr=!down&&wasDown; SIM_T.x=x; SIM_T.y=y; wasDown=down; loop(); g_ms+=1; }
+void idle(int ms){ uint32_t end=g_ms+ms; while(g_ms<end) frame(false,0,0); }
+void tap(int x,int y){ for(int i=0;i<4;i++) frame(true,x+(i%2),y); frame(false,x,y); idle(200); }
+void hold(int x,int y,int ms){ uint32_t end=g_ms+ms; int i=0; while(g_ms<end){ frame(true,x+((i++%3)-1)*2,y+((i%2)?2:-1)); } }  // 1-2 px wobble
+void release(){ frame(false,0,0); idle(200); }
+void stroke(){ for(int k=0;k<3;k++) for(int i=0;i<12;i++) frame(true,80+i*14,120+(i%3)); frame(false,0,0); idle(100); }
+void snap(const char*name){ char fn[64]; snprintf(fn,64,"%s.ppm",name); FILE*f=fopen(fn,"wb"); fprintf(f,"P6 320 240 255\n");
+  for(int y=0;y<240;y++)for(int x=0;x<320;x++){uint16_t c=FB[y][x]; unsigned char p[3]={(unsigned char)(((c>>11)&31)*255/31),(unsigned char)(((c>>5)&63)*255/63),(unsigned char)((c&31)*255/31)}; fwrite(p,1,3,f);} fclose(f);}
+int fails=0;
+void check(bool ok,const char*what){ printf("%s  %s\n", ok?"PASS":"FAIL", what); if(!ok)fails++; }
+const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
+
+int main(){
+  setup(); idle(4500);
+  check(introDone && view==V_FACE, "intro finishes on Mochi's face"); snap("01_face_idle");
+  goSleep(SW_NAP); idle(1500); check(sleeping && emo==E_SLEEP,"nap puts Mochi to sleep"); snap("02_sleeping");
+  frame(true,160,120); check(!sleeping,"the first instant of a touch wakes Mochi"); frame(false,160,120); idle(300); check(emo==E_YAWN,"waking shows a yawn, not a boop");
+  goSleep(SW_NIGHT); SIM_RTC.time.hours=1; idle(500); hold(160,120,1300); check(view==V_MENU,"at night, holding on sleeping Mochi opens the menu"); release(); view=V_FACE; SIM_RTC.time.hours=14; idle(300);
+  
+  idle(2000);
+  hold(160,120,1300); check(view==V_MENU, "holding a wobbly finger for 1.3 s opens the menu"); release();
+  snap("03_menu");
+  // press Done (second row, last button)
+  { int bw=(320-28-18)/4; tap(14+3*(bw+6)+bw/2, BTN_Y2+BTN_H/2); }
+  check(view==V_FACE, "Done closes the menu");
+  view=V_CLOCK; idle(300); snap("04_clock");
+  tap(160,120); check(view==V_FACE, "a tap on the clock returns to the face");
+  view=V_CLOCK; idle(300); hold(160,120,1300); check(view==V_MENU, "holding on the clock opens the menu"); release();
+  { int bw=(320-28-18)/4; tap(14+0*(bw+6)+bw/2, BTN_Y2+BTN_H/2); } check(view==V_CLOCK, "menu Clock button opens the clock");
+  tap(160,120); idle(500);
+  stroke(); check(emo==E_LOVE, "stroking the screen shows love"); snap("05_love");
+  idle(4000);
+  hold(160,120,700); release(); check(view==V_FACE && emo!=E_LOVE, "a 0.7 s still press is not a stroke");
+  // auto clock after 3 min idle (daytime)
+  idle(185000); check(view==V_CLOCK, "after 3 minutes alone it shows the clock");
+  tap(160,120);
+  // play screens
+  view=V_PLAY; idle(200); snap("06_play"); tap(160,81); check(view==V_RPS,"Play > rock paper scissors opens"); tap(60,203); idle(200); snap("07_rps");
+  tap(40,22); check(view==V_PLAY,"Back from rock paper scissors");
+  tap(160,116); check(view==V_REFLEX,"reflex opens"); tap(160,120); idle(5000); check(reflexState==2,"reflex eyes pop"); tap(160,120); check(reflexState==3 && reflexMs>0,"reflex records a time"); snap("08_reflex");
+  tap(40,22); idle(200); check(view==V_PLAY,"Back from reflex goes to the game list");
+  goFace(); idle(300);
+  showMessage("message","Don't forget lunch at one!",false,S_MSG,5,SND_MSG); idle(600); snap("09_message"); tap(160,120); check(view==V_FACE,"tap closes a message");
+  view=V_TODO; todos[0].text="Buy groceries"; todos[0].done=false; todos[1].text="Call mom"; todos[1].done=true; todoN=2; idle(200); snap("10_todo");
+  tap(160,48+13); check(todos[0].done,"tap ticks a to-do");
+  goFace();
+  // emotions gallery
+  const Emo gal[]={E_HAPPY,E_SAD,E_ANGRY,E_SURPRISED,E_DIZZY,E_SMUG,E_CRYING,E_CONFUSED,E_HUNGRY,E_LAUGH,E_SHY,E_EXCITED};
+  for(int i=0;i<12;i++){ setEmo(gal[i],3000); idle(900); char n[32]; snprintf(n,32,"e%02d_%s",i,EMO_NAMES[gal[i]]); snap(n); }
+  setEmo(E_HAPPY,0); idle(500); check(emo!=E_HAPPY,"(known) a feeling with no time limit gets replaced by the mood");
+  goSleep(SW_NAP); idle(500); SIM_PWR=true; idle(200); check(view==V_MENU && !sleeping,"power button opens the menu and wakes Mochi"); SIM_PWR=true; idle(200); check(view==V_FACE,"power button again closes the menu");
+  frame(true,200,100); snap("11_debug_touch"); frame(false,0,0);
+  // ---- bath time ----
+  {
+    goFace(); sleeping=false; emoUntil=0; idle(300);
+    wash(); idle(300); check(scene==SC_BATH && emo==E_BATH, "bath: Mochi closes its eyes happily");
+    { std::vector<int16_t> v(VMAX); size_t n=appendClip(v.data(),0,SND_BATH); v.resize(n); check(SIM_AUDIO==v, "bath: says bath time"); }
+    idle(1500); snap("b1_bath_shower");
+    int p0=SIM_PLAYS; tap(160,120); check(scene==SC_BATH && SIM_PLAYS==p0, "bath: taps do not interrupt the bath");
+    idle(1100); snap("b2_bath_bubbles");
+    idle(1100); snap("b3_bath_shake");
+    idle(900); check(emo==E_EXCITED, "bath: ends sparkly"); snap("b4_bath_sparkly");
+    idle(1800); check(scene==SC_NONE, "bath: the show ends by itself");
+  }
+  // ---- snack time ----
+  {
+    goFace(); emoUntil=0; idle(300);
+    feed(); idle(250); snap("e1_food_drops"); check(scene==SC_EAT && emo==E_SURPRISED, "snack: food drops in, eyes go big");
+    idle(1500); check(bites>=1 && emo==E_EAT, "snack: Mochi starts eating"); snap("e2_first_bite");
+    idle(800); snap("e3_more_bites"); check(bites==3, "snack: three bites so far");
+    idle(1300); check(bites==4 && emo==E_LOVE, "snack: food gone, so yummy"); snap("e4_yummy");
+    idle(1800); check(scene==SC_NONE, "snack: the show ends by itself");
+  }
+  // ---- both foods stay on screen while they bounce ----
+  for (int kind = 0; kind < 2; kind++) {
+    goFace(); emoUntil=0; idle(300); feed(); foodKind=kind; idle(900);
+    bool seen=false; for(int y=180;y<235;y++) for(int x=140;x<180;x++) if(FB[y][x]!=C_BG) seen=true;
+    check(seen, kind==0 ? "snack: the rice ball stays visible while it bounces" : "snack: the cookie stays visible while it bounces");
+    idle(5000);
+  }
+  // ---- voice commands ----
+  {
+    auto clipSamples=[&](int id){ std::vector<int16_t> v(VMAX); size_t n=appendClip(v.data(),0,id); v.resize(n); return v; };
+    goFace(); emoUntil=0; idle(300);
+    srState=0; openMenu(); idle(100); menuArmed=true; menuButton(7); idle(100);
+    check(listenState==LS_IDLE && view==V_FACE, "voice: before the ears are ready, Talk just says so");
+    srState=1;
+    openMenu(); idle(100); menuButton(7);
+    check(listenState==LS_PREP && emo==E_LISTEN && SIM_AUDIO==clipSamples(SND_LISTEN), "voice: Talk makes Mochi say yes? and get ready");
+    idle(400); check(listenState==LS_ON && micOn && !M5.Speaker.on && M5.Mic.on && SIM_SR_MODE==SR_MODE_COMMAND && !SIM_SR_PAUSED, "voice: the microphone takes over and the recognizer listens");
+    snap("v1_listening");
+    int p0=SIM_PLAYS; talk(SND_HI); check(SIM_PLAYS==p0, "voice: Mochi stays quiet while listening");
+    srEvent(nullptr, SR_EVENT_COMMAND, VC_BATH, 0); idle(200);
+    check(listenState==LS_IDLE && !micOn && M5.Speaker.on && !M5.Mic.on && SIM_SR_PAUSED, "voice: after a command the speaker gets the wiring back");
+    check(scene==SC_BATH, "voice: \"take a bath\" starts bath time"); idle(6500);
+    goFace(); emoUntil=0; idle(200);
+    listenRequest(); idle(400); srEvent(nullptr, SR_EVENT_TIMEOUT, 0, 0); idle(100);
+    check(emo==E_CONFUSED && SIM_AUDIO==clipSamples(SND_DIDNTGET), "voice: silence gets a say that again?");
+    idle(2000); listenRequest(); idle(400); srEvent(nullptr, SR_EVENT_COMMAND, VC_TIMER10, 0); idle(100);
+    check(mochiTimerEnd && mochiTimerEnd - millis() > 590000 && mochiTimerEnd - millis() <= 600000, "voice: set a timer for ten minutes");
+    mochiTimerEnd=0; idle(1500);
+    listenRequest(); idle(400); srEvent(nullptr, SR_EVENT_COMMAND, VC_LOVE, 0); idle(100);
+    check(emo==E_LOVE && SIM_AUDIO==clipSamples(SND_LOVETOO), "voice: I love you gets I love you too");
+    idle(2600); listenRequest(); idle(400); srEvent(nullptr, SR_EVENT_COMMAND, VC_DANCE, 0); idle(1800);
+    check(scene==SC_DANCE, "voice: dance starts a dance"); snap("v2_dance"); idle(4000); check(scene==SC_NONE, "voice: the dance ends by itself");
+    idle(500); listenRequest(); idle(400); tap(160,120); check(listenState==LS_IDLE && !micOn && M5.Speaker.on, "voice: a tap cancels listening");
+    idle(1500); emoUntil=0; SIM_PROX=200; idle(900); check(listenState!=LS_IDLE, "voice: a hand near the chin starts listening"); SIM_PROX=10; idle(200);
+    srEvent(nullptr, SR_EVENT_COMMAND, VC_HOW, 0); idle(200); check(listenState==LS_IDLE, "voice: how are you gets an answer");
+    idle(2000); listenRequest(); idle(400); idle(7200); check(listenState==LS_IDLE && M5.Speaker.on, "voice: listening always ends, even if the recognizer stays silent");
+    idle(2000);
+  }
+  // ---- music ----
+  {
+    goFace(); emoUntil=0; idle(300);
+    SIM_WIFI=0; idle(50); view=V_PLAY; idle(200); snap("m0_play_screen"); tap(160,208);
+    { std::vector<int16_t> v(VMAX); size_t n=appendClip(v.data(),0,SND_NOWIFI); v.resize(n); check(!musicOn && SIM_AUDIO==v, "music: without Wi-Fi Mochi says so"); }
+    SIM_WIFI=1; idle(50); view=V_PLAY; idle(200); tap(160,208);
+    check(musicOn && view==V_FACE && musReq.load()==(int)musicStation, "music: Play > Music starts the radio");
+    idle(7000); musicLevel=0.6f; idle(400); snap("m1_headphones"); check(since(musicBarAt)>6000, "music: the controls hide after a while");
+    tap(160,120); idle(100); check(since(musicBarAt)<1000, "music: a tap shows the controls"); snap("m2_controls");
+    tap(262, 240-31); check(musicOn && musReq.load()==1, "music: Next picks the next station");
+    lastInteract=millis()-200000; idle(1500); check(view==V_FACE, "music: no clock face while music plays");
+    tap(160,120); idle(100); tap(160, 240-31); check(!musicOn && musReq.load()==-1, "music: Stop stops it");
+    idle(300); snap("m3_after_music");
+  }
+  // ---- voice checks ----
+  {
+    auto clipSamples=[&](int id){ std::vector<int16_t> v(VMAX); size_t n=appendClip(v.data(),0,id); v.resize(n); return v; };
+    bool allOk=true; for(int id=0;id<SND_COUNT;id++){ auto v=clipSamples(id); if((int)v.size()!=(int)CLIPS[id].n) allOk=false; int pk=0; for(auto x:v) pk=std::max(pk,abs((int)x)); if(pk<15000) allOk=false; }
+    check(allOk,"every voice line decodes fully and is loud enough");
+    goFace(); sleeping=false; int p0=SIM_PLAYS; tapCount=0; tapWindow=0; onTap(); auto a=SIM_AUDIO;
+    auto boop=clipSamples(SND_BOOP), hee=clipSamples(SND_HEE);
+    check(SIM_PLAYS>p0 && (a==boop || a==hee),"one tap says boop or hee");
+    sleeping=true; wake(); a=SIM_AUDIO; auto yw=clipSamples(SND_YAWN), hi=clipSamples(SND_OHHI);
+    check(a.size()==yw.size()+SR/12+hi.size() && std::equal(yw.begin(),yw.end(),a.begin()),"waking up: yawn, then oh hi there");
+    showMessage("message","x",false,S_MSG,5,SND_MSG); a=SIM_AUDIO; auto mg=clipSamples(SND_MSG);
+    check(a.size()>mg.size() && std::equal(mg.begin(),mg.end(),a.end()-mg.size()),"a message plays a chime, then you got a message");
+    tap(160,120); goFace();
+    volume=0; p0=SIM_PLAYS; talk(SND_HI); check(SIM_PLAYS==p0,"volume zero stays silent"); volume=60;
+    FILE* f=fopen("voice_check.raw","wb"); auto h=clipSamples(SND_HELLO); fwrite(h.data(),2,h.size(),f); fclose(f);
+  }
+  printf("\n%d failures\n",fails); return fails;
+}
