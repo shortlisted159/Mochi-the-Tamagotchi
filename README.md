@@ -42,6 +42,8 @@ A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi 
 
 Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs entirely on the cube: no internet, no account, nothing sent anywhere. Speak clearly from about an arm's length away.
 
+**AI chat**: with Wi-Fi and a Groq key (see AI keys below), say anything that isn't a command, like "I had such a long day". Mochi thinks for a moment ("hmm, let me think"), then answers out loud in character, with a feeling in its voice, natural pauses and stretched words ("Hmmmm... how was your day??"). Its mood and needs change with the conversation, it remembers the last few things you said, and if you ask it to eat, bathe, nap, dance, play music or set a timer, it does. A tap stops it. Free Groq accounts allow about 100 replies a day; after that Mochi says it's all talked out.
+
 **Wi-Fi, with no typing into code**: the first time, Mochi opens its own Wi-Fi called `Mochi-setup` and shows a code on its screen. Scan the code with your phone camera to join it, a page opens, pick your home Wi-Fi and type its password there. Mochi remembers it. To change it later: menu > Phone app > Change Wi-Fi. If Mochi can't reach its Wi-Fi for 25 seconds, it opens `Mochi-setup` again by itself.
 
 **AI keys**: on the same setup page (or the phone app's "Wi-Fi and AI keys" link), paste a free [Groq key](https://console.groq.com/keys) for voice and chat and a free [Gemini key](https://aistudio.google.com/apikey) for the camera. Mochi keeps them, checks that they work, and the page only ever shows their last 4 characters.
@@ -52,7 +54,7 @@ Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs enti
 
 | Folder | What is in it |
 | --- | --- |
-| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its Wi-Fi and AI keys page (`mochi_setup_page.h`), its four voices (`src/voices/`), the radio audio output, and `partitions.csv` |
+| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), AI chat (`mochi_chat.h`), its Wi-Fi and AI keys page (`mochi_setup_page.h`), its four voices (`src/voices/`), the radio audio output, and `partitions.csv` |
 | `firmware/mochi_ears_setup/` | A one-time sketch that puts the speech models on the cube |
 | `voice/` | How Mochi's voice was made: neural text-to-speech reshaped into a baby-robot voice |
 | `simulator/` | A desktop simulator that runs the firmware without the cube, with scripted checks |
@@ -76,6 +78,8 @@ You need an M5Stack CoreS3 or CoreS3 Lite and a USB-C cable. No soldering.
 - `WIFI_NAME`, `WIFI_PASS`: optional. Leave them empty and set up Wi-Fi from your phone instead (see above). The ESP32-S3 only sees 2.4 GHz Wi-Fi.
 - `TIMEZONE`, `WEATHER_LAT`, `WEATHER_LON`: your time zone and city, for the clock and weather.
 - `MOCHI_VOICE`: 0 classic, 1 toddler, 2 soft, 3 bouncy.
+- `OWNER_NAME`: your name, so Mochi can use it when it chats.
+- `CHAT_VOICE`, `CHAT_PITCH`: the Groq voice for chat replies (`autumn`, `diana`, `hannah`, `austin`, `daniel`, `troy`) and how much smaller and higher Mochi makes it (1.3 by default; 1.0 leaves it as it is).
 - `S`: face size.
 - `STATIONS`: radio stations (any `http://` MP3 stream).
 
@@ -89,7 +93,7 @@ make          # builds the firmware against stand-in libraries and runs the chec
 make night    # an overnight run: sleep, alarm, reminders
 ```
 
-It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, the voice-command flow, Wi-Fi setup (hotspot, setup page, wrong and right passwords, the phone app screen) and the AI keys.
+It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, the voice-command flow, Wi-Fi setup (hotspot, setup page, wrong and right passwords, the phone app screen), the AI keys, and AI chat against a pretend Groq (commands vs chat, thinking, speaking, moods, daily limits, a wrong key, the voice effect).
 
 **Serial monitor** (115200 baud) shows what Mochi is doing: `[wifi] ...` lines say which network it is joining, why a join failed, and the phone app's address; `[ears] ...` says whether voice commands are ready; `[keys] ...` says whether the AI keys work.
 
@@ -104,12 +108,17 @@ Mochi has four voices. Compare them in `extras/mochi-voice-picker.html` (downloa
 | 2 | soft | The lowest and breathiest |
 | 3 | bouncy | Bright and playful, a hint of robot |
 
-## Live chat hooks
+## How AI chat works
 
-- `setEmo(E_THINK, 0)` while waiting for an answer, with `talk(SND_THINK)` or `talk(SND_GOODQ)` to fill the wait.
-- `setEmo(E_TALK, 0)` while the answer plays. Set `chatMouth` from 0 to 1 with the loudness of the audio, and back to -1 when it ends.
-- `SND_DUNNO` and `SND_BYE` are there for "I don't know" and goodbye.
-- AI keys: `groqKey()` and `geminiKey()` return the keys pasted on the setup page. For development you can instead put `#define GROQ_API_KEY "gsk_..."` and `#define GEMINI_API_KEY "AIza..."` in `firmware/mochi/secrets.h`; keys pasted on the phone win. Git ignores `secrets.h`, so keys stay off GitHub.
+`firmware/mochi/mochi_chat.h`, all on the cube, no helper computer:
+
+1. While Mochi listens, the offline recognizer looks for a command and the same audio is kept in memory. A command runs at once. Otherwise Mochi waits until you stop talking.
+2. The recording goes to Groq's Whisper (`whisper-large-v3-turbo`) to become text.
+3. `openai/gpt-oss-20b` (or `gpt-oss-120b` when the first is used up for the day) writes one short spoken line as JSON: the line, a mood, changes to Mochi's needs and an optional action. The prompt carries Mochi's needs, the time, the weather and the last few lines, and asks for a feeling in brackets, fillers, stretched words, `...` pauses and `??`.
+4. The line is tidied for the voice (feeling first, at most two `?` or `!`, under 200 characters) and spoken by Groq's Orpheus voice.
+5. The cube stretches the audio 1.3x longer without changing its pitch (WSOLA), then plays it 1.3x faster: the voice comes out smaller and higher, and every pause and stretch keeps its length. The mouth follows the loudness.
+
+Keys: `groqKey()` and `geminiKey()` return the keys pasted on the setup page. For development you can instead put `#define GROQ_API_KEY "gsk_..."` and `#define GEMINI_API_KEY "AIza..."` in `firmware/mochi/secrets.h`; keys pasted on the phone win. Git ignores `secrets.h`, so keys stay off GitHub. The serial monitor shows `[chat] heard: ...` and `[chat] says: ...` for each reply.
 
 ## How the voice was made
 
@@ -119,6 +128,7 @@ See [`voice/README.md`](voice/README.md). In short: [Kokoro-82M](https://hugging
 
 - [M5Unified and M5GFX](https://github.com/m5stack/M5Unified) by M5Stack (MIT). `firmware/mochi/AudioOutputM5Speaker.h` is copied from the M5Unified examples, with its license.
 - [ESP8266Audio](https://github.com/earlephilhower/ESP8266Audio) by Earle F. Philhower (GPL-3.0), installed from the Library Manager, not included here.
+- Chat runs on [Groq](https://groq.com): Whisper, GPT-OSS and Canopy Labs' Orpheus voice.
 - [ESP-SR](https://github.com/espressif/esp-sr) and the [Arduino core for ESP32](https://github.com/espressif/arduino-esp32) by Espressif.
 - Mochi's voice was generated with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) through [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx), and reshaped with [WORLD](https://github.com/mmorise/World).
 - Radio streams by [SomaFM](https://somafm.com), [Radio Paradise](https://radioparadise.com), [181.fm](https://181.fm) and [FIP](https://www.radiofrance.fr/fip). Weather from [Open-Meteo](https://open-meteo.com).

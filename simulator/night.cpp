@@ -15,6 +15,7 @@ void frame(bool down,int x,int y){ SIM_T.pr=down; SIM_T.wp=down&&!wasDown; SIM_T
 void idle(int ms){ uint32_t end=g_ms+ms; while(g_ms<end) frame(false,0,0); }
 const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
 void st(const char*l){ printf("%-28s view=%-6s emo=%-8s sleeping=%d why=%d introDone=%d lastInteract_age=%u\n",l,VN[view],EMO_NAMES[emo],sleeping,(int)sleepWhy,introDone,g_ms-lastInteract);}
+int groqPost(const char*, const char*, const uint8_t*, size_t, String*, uint8_t**, size_t*) { return 404; }   // no chat in this run
 int main(){
   SIM_SAVE("HomeWiFi","homepass1");
   setup(); idle(4500); st("after intro");

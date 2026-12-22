@@ -32,6 +32,7 @@ void grab(){ std::vector<uint16_t> v(240*320); for(int y=0;y<240;y++)for(int x=0
 uint32_t lastGrab=0;
 void run(int ms){ uint32_t end=g_ms+ms; while(g_ms<end){ bubbleUntil=0; frame(false,0,0); if(g_ms-lastGrab>=66){ lastGrab=g_ms; grab(); } } fprintf(stderr,"run done at %u ms, %zu frames\n",(unsigned)g_ms,FR.size()); }  // about 15 frames a second
 void dump(const char* name){ FILE*f=fopen(name,"wb"); int n=FR.size(); fwrite(&n,4,1,f); for(auto&v:FR) fwrite(v.data(),2,v.size(),f); fclose(f); FR.clear(); }
+int groqPost(const char*, const char*, const uint8_t*, size_t, String*, uint8_t**, size_t*) { return 404; }   // no chat in this run
 int main(){
   SIM_SAVE("HomeWiFi","homepass1");
   setup(); idle(4500); goFace(); idle(500);

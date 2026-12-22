@@ -32,8 +32,9 @@ extern int SIM_PROX, SIM_LIGHT; extern float SIM_G;
 struct I2C{ bool writeRegister8(uint8_t,uint8_t,uint8_t,uint32_t){return true;} bool readRegister(uint8_t,uint8_t r,uint8_t*b,size_t,uint32_t){ int v = r==0x8D?SIM_PROX:SIM_LIGHT; b[0]=v&255;b[1]=(v>>8)&255; if(r==0x88){b[2]=v&255;b[3]=(v>>8)&255;} return true;} };
 struct Disp{ int width(){return 320;} int height(){return 240;} int getRotation(){return 1;} void setRotation(int){} uint16_t color565(uint8_t r,uint8_t g,uint8_t b){return ((r&0xF8)<<8)|((g&0xFC)<<3)|(b>>3);} void fillScreen(uint16_t){} void setBrightness(uint8_t){} };
 extern std::vector<int16_t> SIM_AUDIO; extern int SIM_PLAYS;
-struct Spk{ bool on=true; void tone(float,uint32_t){} void stop(){} void begin(){on=true;} void end(){on=false;} bool isPlaying() const {return false;} void setVolume(uint8_t){}
-  bool playRaw(const int16_t* d,size_t n,uint32_t,bool,uint32_t,int,bool){ SIM_AUDIO.assign(d,d+n); SIM_PLAYS++; return true;} };
+inline uint32_t SIM_RATE=0;
+struct Spk{ bool on=true; void tone(float,uint32_t){} void stop(){} void stop(int){} void begin(){on=true;} void end(){on=false;} bool isPlaying() const {return false;} void setVolume(uint8_t){}
+  bool playRaw(const int16_t* d,size_t n,uint32_t r,bool,uint32_t,int,bool){ SIM_AUDIO.assign(d,d+n); SIM_PLAYS++; SIM_RATE=r; return true;} };
 inline void* ps_malloc(size_t n){ return malloc(n); }
 struct Mic_{ bool on=false; void end(){on=false;} bool begin(){on=true;return true;} bool record(int16_t* d,size_t n,uint32_t){ if(!on) return false; for(size_t k=0;k<n;k++) d[k]=0; return true;} size_t isRecording() const {return 0;} }; struct Imu_{ bool update(){return true;} ImuData getImuData(){ ImuData d; d.accel={0,0,SIM_G}; return d;} };
 extern m5::rtc_datetime_t SIM_RTC;

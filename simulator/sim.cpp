@@ -26,6 +26,30 @@ int fails=0;
 void check(bool ok,const char*what){ printf("%s  %s\n", ok?"PASS":"FAIL", what); if(!ok)fails++; }
 const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
 
+// ---- a pretend Groq for the chat checks
+int SIM_GROQ_STT=200, SIM_GROQ_LLM=200, SIM_GROQ_LLM_20B=200, SIM_GROQ_TTS=200; std::string SIM_GROQ_ACTION="none", SIM_GROQ_MODELS, SIM_GROQ_LASTREQ, SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????";
+int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
+  std::string p(path), b((const char*)body, len);
+  if (p=="audio/transcriptions") { if (b.find("whisper-large-v3-turbo")==std::string::npos || b.find("RIFF")==std::string::npos) return 400; if (SIM_GROQ_STT!=200) return SIM_GROQ_STT; *text=String("{\"text\":\" Hi Mochi, I had a long day.\"}"); return 200; }
+  if (p=="chat/completions") {
+    SIM_GROQ_LASTREQ=b;
+    size_t m=b.find("\"model\":\""); std::string model=b.substr(m+9, b.find('"',m+9)-m-9); SIM_GROQ_MODELS+=model+";";
+    if (model=="openai/gpt-oss-20b" && SIM_GROQ_LLM_20B!=200) return SIM_GROQ_LLM_20B;
+    if (SIM_GROQ_LLM!=200) return SIM_GROQ_LLM;
+    std::string inner="{\"say\":\""+SIM_GROQ_SAY+"\",\"mood\":\"curious\",\"happy\":50,\"full\":0,\"energy\":-2,\"clean\":0,\"action\":\""+SIM_GROQ_ACTION+"\"}", esc;
+    for (char c: inner) { if (c=='"'||c=='\\') esc+='\\'; esc+=c; }
+    *text=String(("{\"id\":\"x\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""+esc+"\"}}]}").c_str()); return 200; }
+  if (p=="audio/speech") {
+    if (SIM_GROQ_TTS!=200) return SIM_GROQ_TTS;
+    if (b.find("canopylabs/orpheus-v1-english")==std::string::npos || b.find("\"voice\":\"hannah\"")==std::string::npos) return 400;
+    const uint32_t sr=24000; const size_t n=sr; uint8_t* w=(uint8_t*)malloc(44+n*2);
+    uint32_t db=n*2, riff=36+db, br=sr*2; uint8_t h[44]={'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,2,0,16,0,'d','a','t','a',0,0,0,0};
+    memcpy(h+4,&riff,4); memcpy(h+24,&sr,4); memcpy(h+28,&br,4); memcpy(h+40,&db,4); memcpy(w,h,44);
+    int16_t* d=(int16_t*)(w+44); for (size_t i=0;i<n;i++){ double t=i/(double)sr; double env=(t<0.4||t>0.6)? sin(3.14159*fmod(t,0.4)/0.4):0; d[i]=(int16_t)(9000*env*sin(2*3.14159*220*t)); }
+    *bin=w; *binLen=44+n*2; return 200; }
+  return 404;
+}
+
 int main(){
   SIM_SAVE("HomeWiFi","homepass1");   // like Sanjukta's cube: it already knows a Wi-Fi
   setup(); idle(4500);
@@ -222,6 +246,71 @@ int main(){
     loadKeys(); check(groqKey()==G && keyPhone[K_GROQ],"keys survive a restart");
     SIM_WIFI=0; idle(300); keyBusy=false; startKeyCheck(); check(!keyBusy,"no check without internet");
     server.request("/api/keys/save",{{"clear","groq"}}); keyBusy=false; SIM_WIFI=1; idle(300);
+  }
+  { // ---- AI chat: commands stay offline, anything else becomes a spoken, feeling reply
+    auto has=[](const std::string& b, const char* t){ return b.find(t)!=std::string::npos; };
+    // the reply is tidied for the voice: feeling first, pauses and question marks kept but not overdone
+    String a=shapeSpeech("Hmmmm.... how was your day???? \xF0\x9F\x98\x8A", "curious");
+    check(a=="[curious] Hmmmm... how was your day??","a reply gets a feeling, tidy pauses and at most two question marks");
+    check(shapeSpeech("[giggling] Heehee, sooo silly!!!", "laugh")=="[giggling] Heehee, sooo silly!!","a feeling the AI chose is kept");
+    { std::string longS(260,'a'); String l=shapeSpeech(String(("Ooh. "+longS).c_str()),"happy"); check(l.length()<=196,"a long reply is cut to fit the voice's 200 characters"); }
+    // the voice effect keeps the timing: 1 s of a 200 Hz tone stays 200 Hz but 1.3x longer, so it plays back in 1 s, 1.3x higher
+    { const int sr=24000; std::vector<int16_t> x(sr); for (int i=0;i<sr;i++) x[i]=(int16_t)(8000*sin(2*M_PI*200*i/sr));
+      std::vector<int16_t> y(sr*2); size_t m=stretchKeepPitch(x.data(),x.size(),1.3f,y.data(),y.size(),sr);
+      int zc=0; for (size_t i=sr/10;i<m-sr/10;i++) if ((y[i-1]<0)!=(y[i]<0)) zc++; double hz=zc/2.0/((m-sr/5)/(double)sr);
+      check(fabs(m/(double)sr-1.3)<0.06 && fabs(hz-200)<8,"the voice effect: same pitch, 1.3x longer before the faster playback"); }
+    // set up: online with a Groq key
+    goFace(); emoUntil=0; idle(300); SIM_WIFI=1; idle(200); setKey(K_GROQ,"gsk_TESTkey1234567890abcdefWXYZ"); keyBusy=false;
+    check(chatCan(),"with Wi-Fi and a Groq key, Mochi can chat");
+    // a known command still runs offline, no Groq at all
+    SIM_GROQ_MODELS=""; listenRequest(); idle(400); srEvent(nullptr, SR_EVENT_COMMAND, VC_LOVE, 0); idle(100);
+    check(emo==E_LOVE && listenState==LS_IDLE && SIM_GROQ_MODELS=="","commands still work offline, without using a chat");
+    idle(2700); emoUntil=0;
+    // silence: no chat, no Groq request used up
+    listenRequest(); idle(400); idle(5300); check(listenState==LS_IDLE && emo==E_CONFUSED && SIM_GROQ_MODELS=="","silence is not sent to Groq");
+    idle(2000); emoUntil=0;
+    // the recognizer giving up mid-sentence doesn't cut you off: Mochi waits for you to finish
+    listenRequest(); idle(400); recLen=16000*2; recVoiceMs=1500; recLastVoice=millis(); srEvent(nullptr, SR_EVENT_TIMEOUT, 0, 0); idle(300);
+    check(listenState==LS_ON,"Mochi keeps listening until you finish your sentence");
+    recLastVoice=millis()-1000; idle(100);
+    check(listenState==LS_CHAT && chatState.load()==CH_WORKING && emo==E_THINK && !micOn,"after you stop talking, Mochi thinks (and says hmm)");
+    snap("c1_thinking");
+    chatTask((void*)(uintptr_t)chatGen.load());
+    check(chatState.load()==CH_READY && chatSay=="[curious] Hmmmm... how was your day??" && chatHeard=="Hi Mochi, I had a long day.","Groq hears you and Mochi gets a feeling-filled reply");
+    check(has(SIM_GROQ_LASTREQ,"Tummy:") && has(SIM_GROQ_LASTREQ,"your human") && has(SIM_GROQ_LASTREQ,"reasoning_effort") && has(SIM_GROQ_LASTREQ,"Hmmmm... how was your day??"),"the AI knows Mochi's needs and how to write a line that sounds alive");
+    happiness=50; float h0=happiness; idle(100);
+    check(listenState==LS_CHAT && chatState.load()==CH_SPEAKING && emo==E_TALK && SIM_RATE==(uint32_t)(24000*1.3f),"Mochi speaks the reply, played smaller and higher");
+    check(fabs(happiness-(h0+11))<0.2f,"the conversation changes Mochi's needs (capped)");
+    idle(300); bool mouth=chatMouth>0; snap("c2_talking"); idle(1200);
+    check(mouth && listenState==LS_IDLE && emo==E_CURIOUS && chatMouth<0 && !chatPcm,"the mouth follows the voice, then Mochi shows its mood");
+    check(histN==1 && histUser[0]=="Hi Mochi, I had a long day.","Mochi remembers what you just talked about");
+    // the next request carries the conversation so far
+    idle(3000); emoUntil=0; listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    SIM_GROQ_LLM_20B=429; SIM_GROQ_MODELS=""; chatTask((void*)(uintptr_t)chatGen.load());
+    check(SIM_GROQ_MODELS=="openai/gpt-oss-20b;openai/gpt-oss-120b;" && chatState.load()==CH_READY,"when one free model is used up for the day, Mochi tries the other");
+    check(has(SIM_GROQ_LASTREQ,"I had a long day"),"the reply knows what you said before");
+    SIM_GROQ_LLM_20B=200; idle(2000); emoUntil=0;
+    // out of free voice for today
+    listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    SIM_GROQ_TTS=429; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);
+    check(listenState==LS_IDLE && emo==E_SLEEPY && bubbleText=="all talked out for now","after the daily limit Mochi says it's all talked out");
+    SIM_GROQ_TTS=200; idle(2600); emoUntil=0;
+    // a wrong key
+    listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    SIM_GROQ_STT=401; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);
+    check(emo==E_SAD && bubbleText=="my Groq key isn't working","a wrong key gets a clear message");
+    SIM_GROQ_STT=200; idle(2600); emoUntil=0;
+    // a tap stops Mochi mid-thought, and the late answer is ignored
+    listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    uint32_t g=chatGen.load(); tap(160,120); check(listenState==LS_IDLE,"a tap stops Mochi mid-thought");
+    chatTask((void*)(uintptr_t)g); idle(200); check(listenState==LS_IDLE && chatState.load()==CH_IDLE,"an answer that comes after a tap is dropped");
+    // a reply that asks for something does it
+    idle(1500); emoUntil=0; hunger=40;
+    SIM_GROQ_SAY="[excited] Yaaay, snack time!"; SIM_GROQ_ACTION="feed";
+    listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    chatTask((void*)(uintptr_t)chatGen.load()); idle(1700);
+    check(scene==SC_EAT && hunger>70,"\"can I give you a snack?\" ends with Mochi eating");
+    idle(6000); clearKey(K_GROQ); SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????"; SIM_GROQ_ACTION="none";
   }
   printf("\n%d failures\n",fails); return fails;
 }

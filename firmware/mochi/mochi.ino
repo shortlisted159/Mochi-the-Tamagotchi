@@ -44,6 +44,10 @@ const char* TIMEZONE    = "IST-5:30";   // India time
 const float WEATHER_LAT = 12.97f;       // Bengaluru; change for another city
 const float WEATHER_LON = 77.59f;
 const float S           = 1.35f;        // face size (1.0 small, 1.5 big)
+// AI chat (needs Wi-Fi and a Groq key, pasted on the setup page)
+const char* OWNER_NAME  = "";           // your name, so Mochi can use it when it chats (optional)
+const char* CHAT_VOICE  = "hannah";     // Groq voice: autumn, diana, hannah (female) or austin, daniel, troy (male)
+const float CHAT_PITCH  = 1.3f;         // how much smaller and higher Mochi makes that voice (1.0 = as it is)
 // Mochi's voice: 0 classic, 1 toddler, 2 soft, 3 bouncy. Change the number and upload again.
 // Listen to them all first: extras/mochi-voice-picker.html
 #ifndef MOCHI_VOICE
@@ -70,7 +74,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.2";
+const char* MOCHI_VERSION = "v4.3";
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
 // ---------------------------------------------------------------- types
@@ -1627,7 +1631,7 @@ const sr_cmd_t VOICE_CMDS[] = {
 };
 const int N_VOICE_CMDS = sizeof(VOICE_CMDS) / sizeof(VOICE_CMDS[0]);
 
-enum ListenState { LS_IDLE, LS_PREP, LS_ON };
+enum ListenState { LS_IDLE, LS_PREP, LS_ON, LS_CHAT };   // LS_CHAT: thinking about or speaking an AI reply
 ListenState listenState = LS_IDLE;
 uint32_t listenT0 = 0;
 volatile float micLevel = 0;                 // how loud you are, for the little sound bars
@@ -1635,6 +1639,12 @@ std::atomic<int> srState{0};                 // 0 starting, 1 ready, -1 not avai
 std::atomic<int> srHeard{-1};
 std::atomic<bool> srTimeout{false};
 int16_t* micBuf[2] = {nullptr, nullptr};
+// while listening, the same audio is also kept here, in case it is chat rather than a command
+const size_t REC_MAX = 16000 * 10;           // 10 seconds
+int16_t* recBuf = nullptr;
+volatile size_t recLen = 0;
+volatile uint32_t recVoiceMs = 0, recLastVoice = 0;
+volatile float recFloor = 1.0f;
 size_t micN = 0;
 int micIdx = 0;
 bool micPrimed = false;
@@ -1661,6 +1671,9 @@ esp_err_t srFill(void* arg, void* out, size_t len, size_t* bytesRead, uint32_t t
   float sum = 0;
   for (size_t i = 0; i < n; i += 8) { float v = micBuf[micIdx][i] / 32768.0f; sum += v * v; }
   micLevel = sqrtf(sum / (n / 8 + 1)) * 6;
+  if (recBuf && recLen + n <= REC_MAX) { memcpy(recBuf + recLen, micBuf[micIdx], len); recLen += n; }
+  if (micLevel < recFloor) recFloor = micLevel;                                   // the quietest moment = the room
+  if (micLevel > max(0.10f, recFloor * 3.0f)) { recVoiceMs += n / 16; recLastVoice = millis(); }   // sounds like you talking
   M5.Mic.record(micBuf[micIdx], n, 16000);
   micIdx ^= 1;
   return ESP_OK;
@@ -1681,8 +1694,15 @@ void srInitTask(void* arg) {                  // loading the speech models takes
 }
 void voiceInit() { xTaskCreatePinnedToCore(srInitTask, "srInit", 8192, nullptr, 1, nullptr, 0); }
 
+void chatBegin();
+void chatTick(uint32_t now);
+void chatCancel();
+bool chatCan();
+extern bool chatTaskRunning;
 void listenRequest() {
   if (!introDone || alarmRinging || listenState != LS_IDLE) return;
+  if (chatTaskRunning) { say("one sec...", 1200); return; }
+  if (!recBuf) recBuf = (int16_t*)ps_malloc(REC_MAX * sizeof(int16_t));
   if (srState.load() < 0) { goFace(); setEmo(E_SAD, 1800); talk(SND_CANTHEAR); return; }
   if (srState.load() == 0) { goFace(); say("ears warming up...", 1800); return; }
   if (sleeping) wake();
@@ -1756,6 +1776,7 @@ void listenTick(uint32_t now) {
       micPrimed = false; micLevel = 0;
       micOn = true;
       srHeard = -1; srTimeout = false;
+      recLen = 0; recVoiceMs = 0; recLastVoice = 0; recFloor = 1.0f;
       sr_set_mode(SR_MODE_COMMAND);
       sr_resume();
       listenState = LS_ON; listenT0 = now;
@@ -1764,23 +1785,33 @@ void listenTick(uint32_t now) {
     }
     return;
   }
+  if (listenState == LS_CHAT) { chatTick(now); return; }
   int heard = srHeard.exchange(-1);
-  bool done = heard >= 0 || srTimeout.exchange(false) || since(listenT0) > 7000;
+  bool srGaveUp = srTimeout.exchange(false);
+  bool canChat = chatCan() && recBuf;
+  bool done;
+  if (heard >= 0) done = true;                // a command: do it right away, offline
+  else if (canChat) {                         // anything else: wait until you finish your sentence
+    bool spoke = recVoiceMs >= 250;
+    done = (spoke && recLastVoice && since(recLastVoice) > 900) || since(listenT0) > 10000 || (!spoke && since(listenT0) > 5000);
+  } else done = srGaveUp || since(listenT0) > 7000;
   if (!done) return;
   micToSpeaker();
   listenState = LS_IDLE;
   emoUntil = 0;
   if (heard >= 0) doVoiceCommand(heard);
+  else if (canChat && recVoiceMs >= 400) { listenState = LS_CHAT; interact(); chatBegin(); }
   else { setEmo(E_CONFUSED, 1800); talk(SND_DIDNTGET); }
 }
 void listenCancel() {
   if (listenState == LS_IDLE) return;
+  if (listenState == LS_CHAT) { chatCancel(); return; }
   if (listenState == LS_ON) micToSpeaker();
   listenState = LS_IDLE;
   setEmo(E_IDLE, 300);
 }
 void drawListening(uint32_t now, int cy) {     // little sound bars that move with your voice
-  if (listenState == LS_IDLE) return;
+  if (listenState == LS_IDLE || listenState == LS_CHAT) return;
   uint16_t ec = eyeCol();
   float lvl = listenState == LS_ON ? min(1.0f, (float)micLevel) : 0;
   int by = cy + 74;
@@ -1792,6 +1823,8 @@ void drawListening(uint32_t now, int cy) {     // little sound bars that move wi
   if (listenState == LS_ON && (now / 500) % 2 == 0) cv.fillCircle(20, 20, 6, C_HEART);       // "recording" dot
   say(listenState == LS_ON ? "listening..." : "yes?", 300);
 }
+#include "mochi_chat.h"      // AI chat (keep this file next to mochi.ino)
+
 void drawDance(uint32_t now, int cy) {
   drawNotes(now, cy);
   float t = since(sceneT0) / 1000.0f;
