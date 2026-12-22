@@ -12,8 +12,9 @@
 //    Play > Music         -> internet radio, with headphones on (needs Wi-Fi)
 //    hand near the chin   -> Mochi says "yes?" and listens for a voice command (or menu > Talk)
 //
-//  On your phone (same Wi-Fi):  open  http://mochi.local
-//    (or the number shown in Mochi's menu, like http://192.168.1.23)
+//  Wi-Fi: no typing needed. Menu > "Set up Wi-Fi" shows a code: scan it with your phone to join
+//    Mochi's own Wi-Fi, a page opens, pick your home Wi-Fi and type its password there.
+//  On your phone (same Wi-Fi): menu > "Phone app" shows a code to scan, or open http://mochi.local
 // =====================================================================
 
 #include <M5Unified.h>
@@ -24,6 +25,10 @@
 #include <HTTPClient.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <DNSServer.h>
+#include <esp_wifi.h>
+#include <esp_mac.h>
+#include <NetworkClientSecure.h>
 #include <atomic>
 #include <AudioFileSourceICYStream.h>   // music: install "ESP8266Audio" by Earle F. Philhower in the Library Manager
 #include <AudioFileSourceBuffer.h>
@@ -33,7 +38,7 @@
                                        // (upload with Tools > Partition Scheme > "Custom": it uses partitions.csv next to this file)
 
 // ============================ YOUR SETTINGS ============================
-const char* WIFI_NAME   = "";           // your Wi-Fi name, inside the quotes (leave empty to use the Wi-Fi Mochi remembers)
+const char* WIFI_NAME   = "";           // optional: your Wi-Fi name (easier: leave empty and use menu > Set up Wi-Fi)
 const char* WIFI_PASS   = "";           // your Wi-Fi password, inside the quotes
 const char* TIMEZONE    = "IST-5:30";   // India time
 const float WEATHER_LAT = 12.97f;       // Bengaluru; change for another city
@@ -54,9 +59,18 @@ const char* const STATIONS[][2] = {
 };
 // =======================================================================
 #include "mochi_voice.h"     // loads the voice chosen above from src/voices
+#if __has_include("secrets.h")
+#include "secrets.h"          // optional: #define GROQ_API_KEY "gsk_..." and GEMINI_API_KEY "AIza..." (git ignores this file)
+#endif
+#ifndef GROQ_API_KEY
+#define GROQ_API_KEY ""
+#endif
+#ifndef GEMINI_API_KEY
+#define GEMINI_API_KEY ""
+#endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.1";
+const char* MOCHI_VERSION = "v4.2";
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
 // ---------------------------------------------------------------- types
@@ -73,7 +87,7 @@ enum Emo {
 enum Scene { SC_NONE, SC_BATH, SC_EAT, SC_DANCE };
 struct Spring { float x, v; };
 enum SleepWhy { SW_NONE, SW_DARK, SW_NAP, SW_NIGHT };
-enum View { V_FACE, V_MENU, V_CLOCK, V_TODO, V_PLAY, V_RPS, V_REFLEX, V_EIGHT, V_MSG };
+enum View { V_FACE, V_MENU, V_CLOCK, V_TODO, V_PLAY, V_RPS, V_REFLEX, V_EIGHT, V_MSG, V_PHONE };
 struct Shape { float wm, hm, rm; };
 struct Todo { String text; bool done; };
 struct Bday { String name; uint8_t m, d; };
@@ -103,6 +117,13 @@ void listenTick(uint32_t now);
 void listenCancel();
 void drawListening(uint32_t now, int cy);
 void drawDance(uint32_t now, int cy);
+void startSetup();
+void setupServer();
+String jsonEsc(const String& s);
+void apStop();
+void openPhone();
+void phoneTouch();
+void drawPhone(uint32_t now);
 void button(int x, int y, int w, int h, const char* label, bool primary);
 bool hit(int tx, int ty, int x, int y, int w, int h);
 
@@ -724,29 +745,312 @@ void minuteChecks(const Clock& c) {
 }
 
 // ---------------------------------------------------------------- wifi, time, weather
-void wifiStart() {
-  WiFi.mode(WIFI_STA);
-  if (strlen(WIFI_NAME) == 0) WiFi.begin();            // no name typed in: use the Wi-Fi Mochi remembers from before
-  else WiFi.begin(WIFI_NAME, WIFI_PASS);               // the cube remembers this one for next time
+//  How Mochi gets online:
+//    1. it tries the Wi-Fi it remembers (or WIFI_NAME above, if you typed one in)
+//    2. if there is none, or it can't reach it, Mochi opens its own little Wi-Fi called
+//       "Mochi-setup". Join it on your phone (scan the code on Mochi's screen), a page opens,
+//       you pick your home Wi-Fi and type its password there. Mochi remembers it.
+//    3. once online, menu > Phone app shows a code to scan that opens the phone app.
+enum NetState { NS_OFF, NS_JOINING, NS_UP, NS_SETUP, NS_TRYNEW };
+NetState netState = NS_OFF;
+uint32_t netSince = 0, apOffAt = 0, lastSavedTry = 0, lastNetLog = 0, keyAutoAt = 0;
+bool apOn = false, changingWifi = false, hadSaved = false, scanBusy = false;
+volatile uint8_t lastReason = 0;
+String apName = "Mochi-setup", apPass = "";
+String joinSsid = "", netWhy = "", scanJson = "[]";
+uint32_t lastScan = 0;
+wifi_config_t prevCfg;
+bool prevOk = false;
+DNSServer dns;
+
+void startSetup();
+void setupServer();
+void netUp();
+
+String savedSsid() {
+  wifi_config_t c;
+  if (esp_wifi_get_config(WIFI_IF_STA, &c) != ESP_OK) return "";
+  char s[33]; memcpy(s, c.sta.ssid, 32); s[32] = 0;
+  return String(s);
 }
+
+String reasonWords(uint8_t r) {
+  switch (r) {
+    case 201: case 210: case 211: case 212: return "can't find that Wi-Fi (Mochi only sees 2.4 GHz)";
+    case 202: case 15: case 204: case 2: case 14: return "wrong password?";
+    case 0: return "no answer from the Wi-Fi";
+    default: return "couldn't connect (code " + String(r) + ")";
+  }
+}
+bool reasonFinal(uint8_t r) { return r == 202 || r == 15 || r == 204 || r == 14 || r == 201 || r == 210 || r == 211; }
+
+void startScan() {
+  if (scanBusy || (lastScan && since(lastScan) < 8000)) return;
+  if (netState == NS_JOINING || netState == NS_TRYNEW) return;   // the radio is busy joining
+  if (WiFi.scanNetworks(true, false) == WIFI_SCAN_FAILED) return;
+  scanBusy = true; lastScan = millis();
+}
+void scanTick() {
+  if (!scanBusy) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  scanBusy = false;
+  if (n < 0) return;
+  String names[24]; int rssi[24]; bool lock[24]; int k = 0;
+  for (int i = 0; i < n && k < 24; i++) {
+    String s = WiFi.SSID(i);
+    if (!s.length()) continue;
+    int j = 0; while (j < k && names[j] != s) j++;
+    if (j < k) { if (WiFi.RSSI(i) > rssi[j]) rssi[j] = WiFi.RSSI(i); continue; }
+    names[k] = s; rssi[k] = WiFi.RSSI(i); lock[k] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN; k++;
+  }
+  WiFi.scanDelete();
+  for (int a = 0; a < k; a++) for (int b = a + 1; b < k; b++) if (rssi[b] > rssi[a]) {
+    String s = names[a]; names[a] = names[b]; names[b] = s;
+    int r = rssi[a]; rssi[a] = rssi[b]; rssi[b] = r;
+    bool l = lock[a]; lock[a] = lock[b]; lock[b] = l;
+  }
+  String j = "[";
+  for (int i = 0; i < k; i++) j += String(i ? "," : "") + "{\"s\":\"" + jsonEsc(names[i]) + "\",\"r\":" + String(rssi[i]) + ",\"l\":" + (lock[i] ? "1" : "0") + "}";
+  scanJson = j + "]";
+  Serial.printf("[wifi] scan found %d networks\n", k);
+}
+
+void apStart() {
+  if (apOn) return;
+  WiFi.softAP(apName.c_str(), apPass.c_str());
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(53, "*", WiFi.softAPIP());                 // every web address leads to the setup page
+  apOn = true;
+  Serial.printf("[wifi] hotspot on: %s  (setup page: http://%s)\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
+}
+void apStop() {
+  if (!apOn) return;
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  apOn = false; changingWifi = false;
+  Serial.println("[wifi] hotspot off");
+}
+
+void wifiStart() {
+  uint8_t mac[6]; esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  char p[16]; snprintf(p, sizeof(p), "mochi%04u", (unsigned)(((mac[4] << 8) | mac[5]) % 10000));
+  apPass = p;
+  WiFi.setHostname("mochi");
+  WiFi.onEvent([](WiFiEvent_t e, WiFiEventInfo_t info) {
+    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lastReason = info.wifi_sta_disconnected.reason;
+  });
+  WiFi.mode(WIFI_STA);
+  setupServer();                                       // the phone pages answer on home Wi-Fi and on Mochi's hotspot
+  if (strlen(WIFI_NAME)) { WiFi.begin(WIFI_NAME, WIFI_PASS); joinSsid = WIFI_NAME; }
+  else {
+    joinSsid = savedSsid();
+    if (joinSsid.length()) WiFi.begin();                // the Wi-Fi Mochi remembers from before
+  }
+  hadSaved = joinSsid.length() > 0;
+  Serial.printf("[wifi] remembered network: %s\n", hadSaved ? joinSsid.c_str() : "(none)");
+  if (hadSaved) { netState = NS_JOINING; netSince = millis(); }
+  else startSetup();                                   // nothing to join yet: open Mochi's own Wi-Fi for setup
+}
+
+void startSetup() {
+  apStart();
+  netWhy = "";
+  if (netState == NS_UP) { changingWifi = true; apOffAt = millis() + 600000; }   // keep the current Wi-Fi until a new one works
+  else {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, false);                     // stop hunting so the hotspot stays steady (the remembered Wi-Fi is kept)
+    netState = NS_SETUP; netSince = millis(); lastSavedTry = millis();
+  }
+  lastScan = 0; startScan();
+}
+
+// called from the setup page: check what was typed, then try it a moment later (after the page gets its answer)
+String pendSsid = "", pendPass = "";
+uint32_t pendAt = 0;
+String joinCheck(const String& s, const String& p) {
+  if (!s.length() || s.length() > 32) return "Type the Wi-Fi name.";
+  if (p.length() > 63) return "That password is too long.";
+  if (p.length() && p.length() < 8) return "Wi-Fi passwords are at least 8 characters.";
+  return "";
+}
+void joinLater(const String& s, const String& p) { pendSsid = s; pendPass = p; pendAt = millis() + 400; joinSsid = s; netWhy = ""; }
+void joinNow() {                                       // try the new network; it is remembered only if it works
+  String s = pendSsid, p = pendPass;
+  pendSsid = ""; pendPass = ""; pendAt = 0;
+  apStart();                                           // keep a way back in, in case this one fails
+  prevOk = esp_wifi_get_config(WIFI_IF_STA, &prevCfg) == ESP_OK && prevCfg.sta.ssid[0];
+  if (scanBusy) { WiFi.scanDelete(); scanBusy = false; }
+  joinSsid = s; netWhy = ""; lastReason = 0;
+  wifiUp = false;
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(s.c_str(), p.length() ? p.c_str() : nullptr);
+  p = "";
+  netState = NS_TRYNEW; netSince = millis();
+  Serial.printf("[wifi] trying new network: %s\n", s.c_str());
+}
+
+void netUp() {
+  netState = NS_UP; wifiUp = true; netWhy = "";
+  ipStr = WiFi.localIP().toString();
+  joinSsid = WiFi.SSID();
+  hadSaved = true;
+  static bool mdnsOn = false;
+  if (!mdnsOn) { mdnsOn = MDNS.begin("mochi"); if (mdnsOn) MDNS.addService("http", "tcp", 80); }
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
+  lastSyncTry = 0; lastWeather = 0;
+  keyAutoAt = millis() + 20000;                        // check the AI keys a little after getting online
+  if (apOn) { changingWifi = false; apOffAt = millis() + 120000; }   // a little longer, so the setup page can show the new address
+  Serial.printf("[wifi] online on %s. Phone app: http://%s  (or http://mochi.local)\n", joinSsid.c_str(), ipStr.c_str());
+}
+
+void netTick(uint32_t now) {
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (apOn) dns.processNextRequest();
+  scanTick();
+  if (pendAt && (int32_t)(now - pendAt) > 0) { joinNow(); now = millis(); }   // fresh time: joinNow just set netSince
+  switch (netState) {
+    case NS_JOINING:
+      if (up) netUp();
+      else if (now - netSince > 25000) {
+        Serial.printf("[wifi] could not reach %s: %s\n", joinSsid.c_str(), reasonWords(lastReason).c_str());
+        startSetup();
+        netWhy = "can't reach " + joinSsid;
+      }
+      break;
+    case NS_TRYNEW:
+      if (up) {
+        netUp();
+        if (view == V_PHONE || view == V_FACE) { setEmo(E_EXCITED, 2500); talk(SND_EXCITED); }
+      } else if ((lastReason && reasonFinal(lastReason) && now - netSince > 6000) || now - netSince > 20000) {
+        netWhy = reasonWords(lastReason);
+        Serial.printf("[wifi] could not join %s: %s\n", joinSsid.c_str(), netWhy.c_str());
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false, false);
+        if (prevOk) esp_wifi_set_config(WIFI_IF_STA, &prevCfg);   // forget the wrong one, keep the old one
+        hadSaved = prevOk;
+        netState = NS_SETUP; netSince = now; lastSavedTry = now; changingWifi = false;
+        if (view == V_PHONE) { setEmo(E_SAD, 2000); talk(SND_AWW); }
+      }
+      break;
+    case NS_SETUP:
+      if (up) netUp();
+      else if (hadSaved && WiFi.softAPgetStationNum() == 0 && now - lastSavedTry > 90000) {
+        lastSavedTry = now;                            // nobody is setting me up: quietly try the remembered Wi-Fi again
+        joinSsid = savedSsid();
+        if (joinSsid.length()) { WiFi.setAutoReconnect(true); WiFi.begin(); netState = NS_JOINING; netSince = now; }
+      }
+      break;
+    case NS_UP:
+      if (!up) {
+        wifiUp = false;
+        if (changingWifi) { netState = NS_SETUP; netSince = now; changingWifi = false; }
+        else { netState = NS_JOINING; netSince = now; }  // the Wi-Fi blinked: the cube tries again by itself
+        Serial.printf("[wifi] lost Wi-Fi: %s\n", reasonWords(lastReason).c_str());
+      } else if (apOn && apOffAt && (int32_t)(now - apOffAt) > 0 && (WiFi.softAPgetStationNum() == 0 || (int32_t)(now - apOffAt) > 180000)) {
+        apStop();
+      }
+      break;
+    default: break;
+  }
+  wifiUp = netState == NS_UP;
+  if (since(lastNetLog) > 30000) {
+    lastNetLog = now;
+    if (netState != NS_UP) Serial.printf("[wifi] state %d, hotspot %s, phones on hotspot %d, last reason %d\n",
+                                         (int)netState, apOn ? "on" : "off", apOn ? WiFi.softAPgetStationNum() : 0, (int)lastReason);
+  }
+}
+
+// ---------------------------------------------------------------- AI keys (typed on the phone, kept on the cube)
+//  Groq (voice to text, chat) and Gemini (camera). Paste them on the setup page (menu > Phone app,
+//  then "Wi-Fi and AI keys"), or put them in secrets.h. The phone pages only ever see the last 4 characters.
+enum KeyId { K_GROQ, K_GEMINI, K_COUNT };
+const char* const KEY_PREF[K_COUNT] = {"kgroq", "kgem"};
+const char* const KEY_CODE[K_COUNT] = {GROQ_API_KEY, GEMINI_API_KEY};
+const char* const KEY_NAME[K_COUNT] = {"groq", "gemini"};
+String keyVal[K_COUNT];
+bool keyPhone[K_COUNT] = {false, false};      // typed on the phone (true) or from secrets.h
+volatile int8_t keyOk[K_COUNT] = {0, 0};      // 0 not checked, 1 works, -1 rejected, -2 couldn't reach, -3 checking
+volatile bool keyBusy = false;
+
+void loadKeys() {
+  for (int i = 0; i < K_COUNT; i++) {
+    keyVal[i] = prefs.getString(KEY_PREF[i], "");
+    keyPhone[i] = keyVal[i].length() > 0;
+    if (!keyPhone[i]) keyVal[i] = KEY_CODE[i];
+    keyOk[i] = 0;
+  }
+}
+String groqKey() { return keyVal[K_GROQ]; }        // for the AI features
+String geminiKey() { return keyVal[K_GEMINI]; }
+
+String keyCheckText(const String& k) {             // what's wrong with a pasted key, or ""
+  if (k.length() < 20) return "That key looks too short.";
+  if (k.length() > 200) return "That key looks too long.";
+  for (unsigned i = 0; i < k.length(); i++) if (k[i] <= ' ' || k[i] == '"') return "That key has a space or quote in it.";
+  return "";
+}
+void setKey(int i, const String& k) {
+  prefs.putString(KEY_PREF[i], k);
+  keyVal[i] = k; keyPhone[i] = true; keyOk[i] = 0;
+  Serial.printf("[keys] %s key saved (ends in %s)\n", KEY_NAME[i], k.substring(k.length() - 4).c_str());
+}
+void clearKey(int i) {
+  prefs.remove(KEY_PREF[i]);
+  keyVal[i] = KEY_CODE[i]; keyPhone[i] = false; keyOk[i] = 0;
+  Serial.printf("[keys] %s key removed\n", KEY_NAME[i]);
+}
+
+int8_t checkOneKey(int i) {                         // asks the service if the key works (a list call, costs nothing)
+  NetworkClientSecure c;
+  c.useBuiltinCACertBundle();                      // real certificate check, so the key only ever goes to the real service
+  HTTPClient h;
+  h.setTimeout(10000);
+  String url = i == K_GROQ ? "https://api.groq.com/openai/v1/models" : "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
+  if (!h.begin(c, url)) return -2;
+  if (i == K_GROQ) h.addHeader("Authorization", "Bearer " + keyVal[i]);
+  else h.addHeader("x-goog-api-key", keyVal[i]);
+  int code = h.GET();
+  h.end();
+  Serial.printf("[keys] %s check: HTTP %d\n", KEY_NAME[i], code);
+  if (code == 200) return 1;
+  if (code == 400 || code == 401 || code == 403) return -1;
+  return -2;
+}
+void keyCheckTask(void*) {
+  for (int i = 0; i < K_COUNT; i++) keyOk[i] = keyVal[i].length() ? -3 : 0;
+  for (int i = 0; i < K_COUNT; i++) if (keyVal[i].length()) keyOk[i] = checkOneKey(i);
+  Serial.printf("[keys] checked (free memory %u KB)\n", (unsigned)(ESP.getFreeHeap() / 1024));
+  keyBusy = false;
+  vTaskDelete(NULL);
+}
+void startKeyCheck() {
+  if (keyBusy || !wifiUp || (!keyVal[K_GROQ].length() && !keyVal[K_GEMINI].length())) return;
+  keyBusy = true;
+  if (xTaskCreatePinnedToCore(keyCheckTask, "keys", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+    keyBusy = false;
+    for (int i = 0; i < K_COUNT; i++) if (keyVal[i].length()) keyOk[i] = -2;
+  }
+}
+String keyInfo(int i) {
+  const String& k = keyVal[i];
+  String end = k.length() >= 4 ? k.substring(k.length() - 4) : String("");
+  return String("{\"set\":") + (k.length() ? "1" : "0") + ",\"end\":\"" + jsonEsc(end) + "\",\"src\":\"" +
+         (k.length() ? (keyPhone[i] ? "phone" : "code") : "") + "\",\"ok\":" + String((int)keyOk[i]) + "}";
+}
+String keysJson(const String& err = "") {
+  return String("{\"groq\":") + keyInfo(K_GROQ) + ",\"gemini\":" + keyInfo(K_GEMINI) + ",\"busy\":" + (keyBusy ? "1" : "0") +
+         ",\"online\":" + (wifiUp ? "1" : "0") + (err.length() ? ",\"err\":\"" + jsonEsc(err) + "\"" : String("")) + "}";
+}
+
 void setupServer();
 
 void wifiTick(uint32_t now) {
-  bool up = WiFi.status() == WL_CONNECTED;
-  if (up && !wifiUp) {
-    wifiUp = true;
-    ipStr = WiFi.localIP().toString();
-    MDNS.begin("mochi");
-    MDNS.addService("http", "tcp", 80);
-    static bool served = false;
-    if (!served) { served = true; setupServer(); }     // set up the phone app once, not on every reconnect
-    configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
-    lastSyncTry = 0; lastWeather = 0;
-  }
-  if (!up && wifiUp) wifiUp = false;
-  if (!wifiUp) return;
-
+  netTick(now);
   server.handleClient();
+  if (!wifiUp) return;
+  if (keyAutoAt && (int32_t)(now - keyAutoAt) > 0) { keyAutoAt = 0; bool need = false; for (int i = 0; i < K_COUNT; i++) need |= keyVal[i].length() && keyOk[i] == 0; if (need) startKeyCheck(); }
+
 
   if (!timeSynced && since(lastSyncTry) > 2000) {
     lastSyncTry = now;
@@ -1371,6 +1675,8 @@ void srInitTask(void* arg) {                  // loading the speech models takes
   esp_err_t e = sr_start(srFill, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M", VOICE_CMDS, N_VOICE_CMDS, srEvent, nullptr);
   if (e == ESP_OK) { sr_set_mode(SR_MODE_OFF); sr_pause(); srState = 1; }
   else srState = -1;
+  Serial.printf("[ears] %s  (free memory: %u KB, big memory: %u KB)\n", e == ESP_OK ? "ready" : "failed to start",
+                (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFreePsram() / 1024));
   vTaskDelete(NULL);
 }
 void voiceInit() { xTaskCreatePinnedToCore(srInitTask, "srInit", 8192, nullptr, 1, nullptr, 0); }
@@ -1557,6 +1863,7 @@ void drawWrapped(const String& s, int cx, int y, int maxW, int lineH, int maxLin
 
 // ---------------------------------------------------------------- menu
 const int SL_X0 = 120, SL_Y_VOL = 100, SL_Y_BRI = 130, BTN_Y1 = 150, BTN_Y2 = 196, BTN_H = 38;
+const int PHONE_X = 196, PHONE_W = 110;
 const char* BTN_LABELS[8] = {"Feed", "Clean", "Nap", "Play", "Clock", "To-do", "Focus", "Talk"};
 
 int sliderX(int x1, uint8_t v) { return SL_X0 + (int)((x1 - SL_X0) * v / 255.0f); }
@@ -1588,11 +1895,11 @@ void drawMenu() {
   cv.setFont(&fonts::Font2);
   cv.setTextColor(C_DIM);
   int batt = M5.Power.getBatteryLevel();
-  String bs = String(batt) + "%" + (M5.Power.isCharging() ? " charging" : "");
-  cv.drawRightString(bs.c_str(), W - 14, 4);
-  String ws = wifiUp ? ipStr : String(strlen(WIFI_NAME) ? "wifi: connecting" : "wifi: not set");
-  ws = String(MOCHI_VERSION) + "  " + String((int)frameMs) + "ms  " + ws;
-  cv.drawRightString(ws.c_str(), W - 14, 20);
+  String bs = String(batt) + "%" + (M5.Power.isCharging() ? " +" : "");
+  cv.drawString(bs.c_str(), 96, 4);
+  cv.drawString(MOCHI_VERSION, 96, 19);
+  bool online = netState == NS_UP;                     // top right: the phone app, or Wi-Fi setup
+  button(PHONE_X, 4, PHONE_W, 30, online ? "Phone app" : (netState == NS_JOINING ? "Wi-Fi..." : "Set up Wi-Fi"), !online);
 
   drawBar(14, 40, "Hunger", hunger);  drawBar(166, 40, "Energy", energy);
   drawBar(14, 62, "Happy", happiness); drawBar(166, 62, "Clean", cleanliness);
@@ -1646,6 +1953,7 @@ void menuTouch(const m5::touch_detail_t& t) {
   if (t.wasReleased()) {
     if (!menuArmed) { menuArmed = true; return; }
     if (dragSlider == 1) talk(SND_HEE);
+    if (dragSlider == 0 && hit(t.x, t.y, PHONE_X, 0, PHONE_W, 38)) { dragSlider = 0; openPhone(); return; }
     if (dragSlider == 0) {
       int bw = (W - 28 - 18) / 4;
       int row = (t.y >= BTN_Y1 && t.y <= BTN_Y1 + BTN_H) ? 0 : ((t.y >= BTN_Y2 && t.y <= BTN_Y2 + BTN_H) ? 1 : -1);
@@ -1849,6 +2157,93 @@ void drawEight(uint32_t now) {
   }
 }
 
+// ---------------------------------------------------------------- phone app + Wi-Fi setup screen
+void drawQr(const String& text, int x, int y, int size) {
+  cv.fillRoundRect(x, y, size, size, 10, TFT_WHITE);
+  cv.qrcode(text.c_str(), x + 8, y + 8, size - 16, 2);
+}
+void fitString(const String& t, int x, int y, int maxW) {   // shorten with "..." so it fits
+  String s = t;
+  while (s.length() > 1 && cv.textWidth(s.c_str()) > maxW) s.remove(s.length() - 1);
+  if (s.length() < t.length() && s.length() > 3) { s.remove(s.length() - 3); s += "..."; }
+  cv.drawString(s.c_str(), x, y);
+}
+void drawPhone(uint32_t now) {
+  cv.fillSprite(C_PANEL);
+  cv_bg = C_PANEL;
+  backButton();
+  bool appMode = netState == NS_UP && !changingWifi;
+  cv.setFont(&fonts::FreeSerifBold12pt7b);
+  cv.setTextColor(C_EYE);
+  cv.drawString(appMode ? "Phone app" : (netState == NS_JOINING ? "Wi-Fi" : "Wi-Fi setup"), 88, 10);
+  cv.setFont(&fonts::Font2);
+  const int tx = 176, tw = W - tx - 8;
+  if (appMode) {
+    drawQr("http://" + ipStr + "/", 12, 50, 156);
+    cv.setTextColor(C_INK);
+    cv.drawString("Phone on the same", tx, 52);
+    cv.drawString("Wi-Fi? Scan this,", tx, 68);
+    cv.drawString("or open:", tx, 84);
+    cv.setTextColor(C_EYE);
+    cv.setFont(&fonts::FreeSansBold9pt7b);
+    if (cv.textWidth(ipStr.c_str()) > tw) cv.setFont(&fonts::Font2);
+    cv.drawString(ipStr.c_str(), tx, 104);
+    cv.setFont(&fonts::Font2);
+    cv.setTextColor(C_DIM);
+    cv.drawString("or mochi.local", tx, 126);
+    fitString("on " + joinSsid, tx, 150, tw);
+    button(tx, 182, tw, 34, "Change Wi-Fi", false);
+  } else if (netState == NS_JOINING) {
+    cv.setTextColor(C_INK);
+    int dots = (now / 400) % 4;
+    String t = "Joining " + joinSsid;
+    for (int i = 0; i < dots; i++) t += ".";
+    cv.setFont(&fonts::FreeSansBold9pt7b);
+    cv.drawCentreString(t.c_str(), W / 2, 80);
+    cv.setFont(&fonts::Font2);
+    cv.setTextColor(C_DIM);
+    cv.drawCentreString("If it can't, Mochi opens its own", W / 2, 112);
+    cv.drawCentreString("Wi-Fi so you can set it up.", W / 2, 128);
+    button(60, 176, 200, 40, "Set up Wi-Fi now", true);
+  } else {
+    drawQr("WIFI:T:WPA;S:" + apName + ";P:" + apPass + ";;", 12, 50, 156);
+    cv.setTextColor(C_INK);
+    cv.drawString("1. Scan to join", tx, 50);
+    cv.drawString("Mochi's Wi-Fi:", tx, 66);
+    cv.setTextColor(C_EYE);
+    cv.drawString(apName.c_str(), tx, 84);
+    cv.drawString(("pass " + apPass).c_str(), tx, 100);
+    cv.setTextColor(C_INK);
+    cv.drawString("2. A page opens.", tx, 122);
+    cv.drawString("Pick your Wi-Fi,", tx, 138);
+    cv.drawString("type its password.", tx, 154);
+    cv.setTextColor(C_DIM);
+    cv.drawString("No page? Open", tx, 176);
+    cv.drawString(WiFi.softAPIP().toString().c_str(), tx, 192);
+    if (changingWifi) button(W - 84, 8, 74, 30, "Cancel", false);
+    String st = "";
+    uint16_t col = C_DIM;
+    if (netState == NS_TRYNEW || pendAt) { st = "joining " + joinSsid + "..."; col = C_EYE; }
+    else if (netWhy.length()) { st = netWhy; col = C_PINK; }
+    if (st.length()) { cv.setTextColor(col); fitString(st, 12, 216, W - 24); }
+  }
+}
+void openPhone() {
+  closeMenu();
+  interact();
+  view = V_PHONE;
+  if (netState == NS_UP && !changingWifi) talk(SND_HEREYOUGO);
+  else if (netState != NS_JOINING) startSetup();
+}
+void phoneTouch() {
+  if (!tapEv) return;
+  if (hit(tapX, tapY, 10, 8, 64, 30)) { goFace(); return; }
+  bool appMode = netState == NS_UP && !changingWifi;
+  if (appMode && hit(tapX, tapY, 176, 182, W - 184, 34)) { startSetup(); return; }
+  if (changingWifi && hit(tapX, tapY, W - 84, 8, 74, 30)) { apStop(); return; }
+  if (netState == NS_JOINING && hit(tapX, tapY, 60, 176, 200, 40)) { startSetup(); return; }
+}
+
 void drawMsg(uint32_t now) {
   cv.fillSprite(C_BG);
   cv_bg = C_BG;
@@ -2015,6 +2410,7 @@ const char APP_HTML[] PROGMEM =
   "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"sendMsg()\">Send</button><small id=\"ms\"></small></div></div>\n"
   "</section>\n"
   "\n"
+  "<p class=\"sub\" style=\"text-align:center;margin-top:18px\"><a href=\"/setup\" style=\"color:var(--dim)\">Wi-Fi and AI keys</a></p>\n"
   "<script>\n"
   "const $=id=>document.getElementById(id), v=id=>$(id).value;\n"
   "const MOODS=[\"happy\",\"excited\",\"love\",\"laugh\",\"curious\",\"surprised\",\"shy\",\"bored\",\"sad\",\"angry\",\"sleepy\",\"dizzy\",\"hungry\",\"wink\",\"yawn\",\"smug\",\"scared\",\"crying\",\"confused\",\"playing\",\"thinking\",\"talking\"];\n"
@@ -2063,6 +2459,8 @@ const char APP_HTML[] PROGMEM =
   "api('state');setInterval(()=>api('state'),4000);\n"
   "</script></body></html>\n";
 
+#include "mochi_setup_page.h"   // the Wi-Fi and AI keys page (keep this file next to mochi.ino)
+
 // ---------------------------------------------------------------- web api
 String jsonEsc(const String& s) {
   String o;
@@ -2106,7 +2504,46 @@ void sendState() {
 }
 
 void setupServer() {
-  server.on("/", []() { server.send_P(200, "text/html", APP_HTML); });
+  server.on("/", []() {
+    if (netState == NS_UP && !changingWifi) server.send_P(200, "text/html", APP_HTML);
+    else server.send_P(200, "text/html", SETUP_HTML);  // not online yet: the Wi-Fi setup page
+  });
+  server.on("/app", []() { server.send_P(200, "text/html", APP_HTML); });
+  server.on("/setup", []() { server.send_P(200, "text/html", SETUP_HTML); });
+  server.on("/api/wifi", []() {
+    const char* st = pendAt ? "trying" : netState == NS_UP ? "up" : netState == NS_TRYNEW ? "trying" : netState == NS_JOINING ? "joining" : "setup";
+    String j = String("{\"state\":\"") + st + "\",\"ssid\":\"" + jsonEsc(joinSsid) + "\",\"ip\":\"" + (netState == NS_UP ? ipStr : String("")) +
+               "\",\"why\":\"" + jsonEsc(netWhy) + "\",\"changing\":" + (changingWifi ? "1" : "0") + "}";
+    server.send(200, "application/json", j);
+  });
+  server.on("/api/scan", []() {
+    startScan();
+    server.send(200, "application/json", String("{\"busy\":") + (scanBusy ? "1" : "0") + ",\"nets\":" + scanJson + "}");
+  });
+  server.on("/api/join", HTTP_POST, []() {
+    String err = joinCheck(server.arg("s"), server.arg("p"));
+    if (err.length()) { server.send(200, "application/json", "{\"ok\":0,\"err\":\"" + jsonEsc(err) + "\"}"); return; }
+    joinLater(server.arg("s"), server.arg("p"));
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+  server.on("/api/keys", []() { server.send(200, "application/json", keysJson()); });
+  server.on("/api/keys/save", HTTP_POST, []() {
+    if (keyBusy) { server.send(200, "application/json", keysJson("Mochi is checking the keys. Try again in a moment.")); return; }
+    if (server.hasArg("clear")) {
+      for (int i = 0; i < K_COUNT; i++) if (server.arg("clear") == KEY_NAME[i]) clearKey(i);
+      server.send(200, "application/json", keysJson()); return;
+    }
+    String g = server.arg("g"), m = server.arg("m");
+    g.trim(); m.trim();
+    String err = g.length() ? keyCheckText(g) : String("");
+    if (!err.length() && m.length()) err = keyCheckText(m);
+    if (err.length()) { server.send(200, "application/json", keysJson(err)); return; }
+    if (g.length()) setKey(K_GROQ, g);
+    if (m.length()) setKey(K_GEMINI, m);
+    startKeyCheck();
+    server.send(200, "application/json", keysJson());
+  });
+  server.on("/api/keys/check", HTTP_POST, []() { startKeyCheck(); server.send(200, "application/json", keysJson()); });
   server.on("/api/state", []() { sendState(); });
   server.on("/api/music", []() {
     interact();
@@ -2214,7 +2651,17 @@ void setupServer() {
     if (t.length()) showMessage("message", t, false, S_MSG, 5, SND_MSG);
     sendState();
   });
-  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  server.onNotFound([]() {
+    if (apOn) {                                        // phones check for a sign-in page this way: send them to setup
+      String h = server.hostHeader(), me = WiFi.softAPIP().toString();
+      if (h != me && h != ipStr && h != "mochi.local") {
+        server.sendHeader("Location", "http://" + me + "/", true);
+        server.send(302, "text/plain", "");
+        return;
+      }
+    }
+    server.send(404, "text/plain", "not found");
+  });
   server.begin();
 }
 
@@ -2238,6 +2685,7 @@ void runIntro(uint32_t now) {
     emo = baseEmo(); emoUntil = 0;
     nextLook = now + 1500; nextMicro = now + 8000;
     lastWater = lastStretch = now;
+    if (!hadSaved && netState == NS_SETUP) { view = V_PHONE; interact(); }   // first time: show how to get Mochi online
   }
 }
 
@@ -2248,6 +2696,7 @@ void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
   Serial.begin(115200);
+  Serial.printf("\n[mochi] %s starting\n", MOCHI_VERSION);
   if (M5.Display.width() < M5.Display.height())
     M5.Display.setRotation((M5.Display.getRotation() + 1) & 3);
   W = M5.Display.width();
@@ -2256,6 +2705,7 @@ void setup() {
   prefs.begin("mochi", false);
   setClockFromUpload();
   loadState();
+  loadKeys();
 
   C_BG     = M5.Display.color565(0, 0, 0);
   C_EYE    = rgbTo565(eyeRGB);
@@ -2393,6 +2843,7 @@ void loop() {
       case V_REFLEX: reflexTouch(t, now); break;
       case V_EIGHT:  if (tapEv && hit(tapX, tapY, 10, 8, 64, 30)) view = V_PLAY; break;
       case V_MSG:    if (holdEv) openMenu(); else if (tapEv) { goFace(); setEmo(E_HAPPY, 1500); } break;
+      case V_PHONE:  if (holdEv) openMenu(); else phoneTouch(); break;
     }
     if (t.isPressed()) interact();
   }
@@ -2444,7 +2895,8 @@ void loop() {
     if (sleeping && sleepWhy == SW_NAP && energy >= 98) wake();
     if (sleeping && sleepWhy == SW_NIGHT && !isNight() && energy > 60) wake();
     if (!sleeping && view == V_FACE && since(lastInteract) > 180000 && !mochiTimerEnd) view = V_CLOCK;
-    if (view != V_FACE && view != V_CLOCK && view != V_MSG && since(lastInteract) > 90000) goFace();
+    bool settingUp = view == V_PHONE && (netState != NS_UP || changingWifi) && since(lastInteract) < 600000;   // give Wi-Fi setup time
+    if (view != V_FACE && view != V_CLOCK && view != V_MSG && !settingUp && since(lastInteract) > 90000) goFace();
   }
 
   if (musicOn && view == V_CLOCK) view = V_FACE;     // music: show the face with headphones
@@ -2519,6 +2971,7 @@ void loop() {
     case V_REFLEX: drawReflex(now); break;
     case V_EIGHT:  drawEight(now); break;
     case V_MSG:    drawMsg(now); break;
+    case V_PHONE:  drawPhone(now); break;
   }
   if (DEBUG_INFO) {
     cv.setFont(&fonts::Font0);

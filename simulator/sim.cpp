@@ -1,7 +1,7 @@
 #include "mochi_impl.cpp"
 #include <cstdio>
 uint16_t FB[240][320];
-namespace fonts { F FreeSerifBold12pt7b{17}, FreeSerifBold9pt7b{13}, Font2{15}, FreeSerif12pt7b{17}, FreeSerifBold18pt7b{25}, FreeSerifBold24pt7b{33}, Font0{8}; }
+namespace fonts { F FreeSerifBold12pt7b{17}, FreeSerifBold9pt7b{13}, Font2{15}, FreeSerif12pt7b{17}, FreeSerifBold18pt7b{25}, FreeSerifBold24pt7b{33}, Font0{8}, FreeSansBold9pt7b{13}; }
 int SIM_SR_MODE=0, SIM_SR_PAUSED=1; bool SIM_PWR=false; std::vector<int16_t> SIM_AUDIO; int SIM_PLAYS=0;
 int SIM_PROX=10, SIM_LIGHT=300; float SIM_G=1.0f;
 m5::rtc_datetime_t SIM_RTC = {{2026,12,21,0},{14,30,0}};
@@ -9,9 +9,6 @@ Ser Serial; m5::touch_detail_t SIM_T; M5_ M5; WiFi_ WiFi; MDNS_ MDNS;
 static uint32_t g_ms=0;
 uint32_t millis(){return g_ms++;} /* time moves on every call, like real hardware */ void delay(uint32_t ms){g_ms+=ms;} long random(long a,long b){return a+rand()%(b-a);} void randomSeed(uint32_t){} uint32_t esp_random(){return 1;}
 // unused network stubs
-int SIM_WIFI=0; int WiFi_::status(){return SIM_WIFI?WL_CONNECTED:0;} void WiFi_::mode(int){} void WiFi_::begin(const char*,const char*){} IP WiFi_::localIP(){return {};} String IP::toString(){return "";}
-void WebServer::on(const char*,std::function<void()>){} void WebServer::onNotFound(std::function<void()>){} void WebServer::begin(){} void WebServer::handleClient(){}
-String WebServer::arg(const char*){return "";} bool WebServer::hasArg(const char*){return false;} void WebServer::send(int,const char*,const String&){} void WebServer::send_P(int,const char*,const char*){}
 bool MDNS_::begin(const char*){return true;} void MDNS_::addService(const char*,const char*,int){}
 void HTTPClient::setTimeout(uint16_t){} bool HTTPClient::begin(const String&){return false;} int HTTPClient::GET(){return 0;} String HTTPClient::getString(){return "";} void HTTPClient::end(){}
 void configTzTime(const char*,const char*,const char*){} bool getLocalTime(struct tm*,uint32_t){return false;} int sntp_get_sync_status(){return 0;}
@@ -30,6 +27,7 @@ void check(bool ok,const char*what){ printf("%s  %s\n", ok?"PASS":"FAIL", what);
 const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
 
 int main(){
+  SIM_SAVE("HomeWiFi","homepass1");   // like Sanjukta's cube: it already knows a Wi-Fi
   setup(); idle(4500);
   check(introDone && view==V_FACE, "intro finishes on Mochi's face"); snap("01_face_idle");
   goSleep(SW_NAP); idle(1500); check(sleeping && emo==E_SLEEP,"nap puts Mochi to sleep"); snap("02_sleeping");
@@ -157,6 +155,73 @@ int main(){
     tap(160,120); goFace();
     volume=0; p0=SIM_PLAYS; talk(SND_HI); check(SIM_PLAYS==p0,"volume zero stays silent"); volume=60;
     FILE* f=fopen("voice_check.raw","wb"); auto h=clipSamples(SND_HELLO); fwrite(h.data(),2,h.size(),f); fclose(f);
+  }
+  { // ---- Wi-Fi: the phone app, and setting up Wi-Fi from a phone (nothing typed into the code)
+    auto has=[](const char* t){ return server.lastBody.find(t)!=std::string::npos; };
+    SIM_WIFI=1; idle(300);
+    check(netState==NS_UP && wifiUp && ipStr=="192.168.1.23","with a remembered Wi-Fi, Mochi gets online");
+    server.request("/"); check(has("<title>Mochi</title>"),"online: Mochi's address opens the phone app");
+    server.request("/setup"); check(has("Pick your Wi-Fi"),"the app's Wi-Fi settings link opens the setup page");
+    goFace(); openMenu(); menuArmed=true; idle(100); snap("p0_menu_online");
+    tap(PHONE_X+50,18); idle(100);
+    check(view==V_PHONE && FB[100][14]==0xFFFF,"menu > Phone app shows a code to scan"); snap("p1_phone_app");
+    tap(176+60,182+17);
+    check(apOn && SIM_AP && changingWifi && netState==NS_UP,"Change Wi-Fi opens Mochi's own Wi-Fi and keeps the current one"); idle(100); snap("p2_change_wifi");
+    tap(W-84+37,8+15); check(!apOn && !changingWifi && netState==NS_UP,"Cancel closes Mochi's Wi-Fi again");
+    goFace(); idle(200);
+    WiFi.simDrop(201); idle(500); check(netState==NS_JOINING && !wifiUp,"Wi-Fi drops: Mochi tries again by itself");
+    idle(26000); check(netState==NS_SETUP && apOn && netWhy.length(),"can't reach it for 25 s: Mochi opens its own Wi-Fi for setup");
+    SIM_STATIONS=1;
+    server.request("/hotspot-detect.html",{},"captive.apple.com");
+    check(server.lastCode==302 && server.lastLocation=="http://192.168.4.1/","a phone's sign-in check is sent to the setup page");
+    server.request("/",{},"192.168.4.1"); check(has("Pick your Wi-Fi") && has("Connect Mochi"),"joining Mochi's Wi-Fi opens the setup page");
+    server.request("/api/scan"); idle(100); server.request("/api/scan");
+    { auto b=server.lastBody; size_t a=b.find("HomeWiFi"), c=b.find("Cafe Free");
+      check(a!=std::string::npos && b.find("HomeWiFi",a+1)==std::string::npos && c!=std::string::npos && a<c && b.find("\"l\":0")!=std::string::npos,
+            "the page lists nearby Wi-Fi: strongest first, no repeats, open ones marked"); }
+    server.request("/api/join",{{"s","HomeWiFi"},{"p","short"}}); check(has("\"ok\":0") && has("at least 8"),"a too-short password is caught right away");
+    int b0=SIM_BEGINS;
+    server.request("/api/join",{{"s","HomeWiFi"},{"p","wrongpass1"}}); check(has("\"ok\":1"),"the page's answer comes back before Mochi switches");
+    idle(600); check(netState==NS_TRYNEW && SIM_BEGINS==b0+1,"then Mochi tries the new Wi-Fi");
+    server.request("/api/wifi"); check(has("\"state\":\"trying\"") && !has("wrongpass1"),"the page sees it trying (and never sees the password)");
+    WiFi.simDrop(202); idle(7000);
+    check(netState==NS_SETUP && netWhy=="wrong password?" && SIM_AP,"wrong password: Mochi says so and keeps its Wi-Fi on");
+    check(!strcmp((const char*)SIM_CFG.sta.password,"homepass1"),"a wrong password is not remembered, the old Wi-Fi stays");
+    server.request("/api/wifi"); check(has("\"why\":\"wrong password?\""),"the page shows why it didn't work");
+    view=V_PHONE; idle(100); snap("p3_wrong_password");
+    server.request("/api/join",{{"s","HomeWiFi"},{"p","homepass2"}}); idle(600); SIM_WIFI=1; idle(300);
+    check(netState==NS_UP && apOn && !strcmp((const char*)SIM_CFG.sta.password,"homepass2"),"right password: online, and remembered for next time");
+    server.request("/api/wifi"); check(has("\"state\":\"up\"") && has("192.168.1.23"),"the page shows Mochi's new address");
+    SIM_STATIONS=0; apOffAt=millis(); idle(200); check(!apOn && !SIM_AP,"with no phone on it any more, Mochi's own Wi-Fi switches off");
+    apStop(); netState=NS_OFF; SIM_SAVE("",""); SIM_WIFI=0; wifiStart(); idle(100);
+    check(netState==NS_SETUP && apOn && !hadSaved,"a brand-new cube opens its own Wi-Fi for setup straight away");
+    check(apPass.length()==9 && apPass.substring(0,5)=="mochi","its Wi-Fi password is mochi + 4 digits, shown on screen");
+    view=V_PHONE; idle(100); snap("p4_first_setup");
+    goFace(); openMenu(); idle(100); snap("p5_menu_setup");
+    goFace(); SIM_SAVE("HomeWiFi","homepass2"); SIM_WIFI=1; idle(300);
+  }
+  { // ---- AI keys: pasted on the setup page, kept on the cube, never shown in full
+    auto has=[](const char* t){ return server.lastBody.find(t)!=std::string::npos; };
+    const char* G="gsk_TESTkey1234567890abcdefWXYZ";
+    keyBusy=false; SIM_WIFI=1; idle(200);
+    server.request("/setup"); check(has("AI keys") && has("console.groq.com/keys") && has("aistudio.google.com/apikey"),"the setup page has the AI keys card with links to get keys");
+    server.request("/app"); check(has("Wi-Fi and AI keys"),"the phone app links to Wi-Fi and AI keys");
+    server.request("/api/keys"); check(has("\"groq\":{\"set\":0") && has("\"gemini\":{\"set\":0"),"no keys to start with");
+    server.request("/api/keys/save",{{"g","gsk_short"}}); check(has("too short") && !groqKey().length(),"a too-short key is refused");
+    server.request("/api/keys/save",{{"g","gsk_has a space in it 1234567890"}}); check(has("space") && !groqKey().length(),"a key with a space is refused");
+    server.request("/api/keys/save",{{"g",G}});
+    check(groqKey()==G && prefs.getString("kgroq","")==G,"a good Groq key is saved on the cube");
+    check(has("\"end\":\"WXYZ\"") && has("\"src\":\"phone\"") && !has("TESTkey"),"the page sees only the last 4 characters");
+    check(keyBusy && has("\"busy\":1"),"saving starts a check with Groq");
+    server.request("/api/keys/save",{{"m","AIzaSyTESTgeminiKey0987654321"}}); check(has("checking the keys") && !geminiKey().length(),"while checking, a new save waits");
+    keyBusy=false; keyOk[K_GROQ]=1;
+    server.request("/api/keys/save",{{"m","AIzaSyTESTgeminiKey0987654321"}}); check(geminiKey()=="AIzaSyTESTgeminiKey0987654321" && groqKey()==G,"saving the Gemini key keeps the Groq key");
+    keyBusy=false;
+    server.request("/api/keys"); check(!has("TESTgemini") && !has("TESTkey") && has("\"end\":\"4321\""),"neither key ever leaves the cube in full");
+    server.request("/api/keys/save",{{"clear","gemini"}}); check(!geminiKey().length() && prefs.getString("kgem","")=="" && groqKey()==G,"Remove takes away just that key");
+    loadKeys(); check(groqKey()==G && keyPhone[K_GROQ],"keys survive a restart");
+    SIM_WIFI=0; idle(300); keyBusy=false; startKeyCheck(); check(!keyBusy,"no check without internet");
+    server.request("/api/keys/save",{{"clear","groq"}}); keyBusy=false; SIM_WIFI=1; idle(300);
   }
   printf("\n%d failures\n",fails); return fails;
 }

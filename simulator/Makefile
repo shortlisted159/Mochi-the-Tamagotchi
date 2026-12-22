@@ -10,7 +10,7 @@ FLAGS = -std=gnu++17 -O1 -w -I. -DMOCHI_SIM -I$(FW) -DMOCHI_VOICE=$(VOICE)
 all: sim
 	./sim
 
-mochi_impl.cpp: $(FW)/mochi.ino $(FW)/mochi_voice.h $(FW)/mochi_face.h
+mochi_impl.cpp: $(FW)/mochi.ino $(FW)/*.h
 	cp $(FW)/mochi.ino mochi_impl.cpp
 	cp $(FW)/mochi_voice.h mochi_voice.h
 	cp $(FW)/mochi_face.h mochi_face.h

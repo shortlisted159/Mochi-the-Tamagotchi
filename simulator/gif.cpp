@@ -1,7 +1,7 @@
 #include "mochi_impl.cpp"
 #include <cstdio>
 uint16_t FB[240][320];
-namespace fonts { F FreeSerifBold12pt7b{17}, FreeSerifBold9pt7b{13}, Font2{15}, FreeSerif12pt7b{17}, FreeSerifBold18pt7b{25}, FreeSerifBold24pt7b{33}, Font0{8}; }
+namespace fonts { F FreeSerifBold12pt7b{17}, FreeSerifBold9pt7b{13}, Font2{15}, FreeSerif12pt7b{17}, FreeSerifBold18pt7b{25}, FreeSerifBold24pt7b{33}, Font0{8}, FreeSansBold9pt7b{13}; }
 int SIM_SR_MODE=0, SIM_SR_PAUSED=1; bool SIM_PWR=false; std::vector<int16_t> SIM_AUDIO; int SIM_PLAYS=0;
 int SIM_PROX=10, SIM_LIGHT=300; float SIM_G=1.0f;
 m5::rtc_datetime_t SIM_RTC = {{2026,12,21,0},{14,30,0}};
@@ -9,9 +9,6 @@ Ser Serial; m5::touch_detail_t SIM_T; M5_ M5; WiFi_ WiFi; MDNS_ MDNS;
 static uint32_t g_ms=0;
 uint32_t millis(){return g_ms++;} /* time moves on every call, like real hardware */ void delay(uint32_t ms){g_ms+=ms;} long random(long a,long b){return a+rand()%(b-a);} void randomSeed(uint32_t){} uint32_t esp_random(){return 1;}
 // unused network stubs
-int SIM_WIFI=0; int WiFi_::status(){return SIM_WIFI?WL_CONNECTED:0;} void WiFi_::mode(int){} void WiFi_::begin(const char*,const char*){} IP WiFi_::localIP(){return {};} String IP::toString(){return "";}
-void WebServer::on(const char*,std::function<void()>){} void WebServer::onNotFound(std::function<void()>){} void WebServer::begin(){} void WebServer::handleClient(){}
-String WebServer::arg(const char*){return "";} bool WebServer::hasArg(const char*){return false;} void WebServer::send(int,const char*,const String&){} void WebServer::send_P(int,const char*,const char*){}
 bool MDNS_::begin(const char*){return true;} void MDNS_::addService(const char*,const char*,int){}
 void HTTPClient::setTimeout(uint16_t){} bool HTTPClient::begin(const String&){return false;} int HTTPClient::GET(){return 0;} String HTTPClient::getString(){return "";} void HTTPClient::end(){}
 void configTzTime(const char*,const char*,const char*){} bool getLocalTime(struct tm*,uint32_t){return false;} int sntp_get_sync_status(){return 0;}
@@ -36,6 +33,7 @@ uint32_t lastGrab=0;
 void run(int ms){ uint32_t end=g_ms+ms; while(g_ms<end){ bubbleUntil=0; frame(false,0,0); if(g_ms-lastGrab>=66){ lastGrab=g_ms; grab(); } } fprintf(stderr,"run done at %u ms, %zu frames\n",(unsigned)g_ms,FR.size()); }  // about 15 frames a second
 void dump(const char* name){ FILE*f=fopen(name,"wb"); int n=FR.size(); fwrite(&n,4,1,f); for(auto&v:FR) fwrite(v.data(),2,v.size(),f); fclose(f); FR.clear(); }
 int main(){
+  SIM_SAVE("HomeWiFi","homepass1");
   setup(); idle(4500); goFace(); idle(500);
   wash(); run(6400); dump("bath.raw"); fprintf(stderr,"bath dumped\n");
   emoUntil=0; fprintf(stderr,"idle...\n"); idle(800); fprintf(stderr,"feed\n"); feed(); run(5400); dump("eat.raw");

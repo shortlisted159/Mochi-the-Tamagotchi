@@ -15,7 +15,7 @@ A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi 
 **On the cube**
 - Stroke the screen for love and a purr. Tap to boop (3+ taps make it giggle, 7+ and it says "hey, stop poking me!").
 - Shake it and it gets dizzy. Tilt it and the eyes slide.
-- Hold a finger on the screen for 1 second to open the menu: needs (hunger, energy, happy, clean), volume, brightness, Feed, Clean, Nap, Play, Clock, To-do, Focus, Talk.
+- Hold a finger on the screen for 1 second to open the menu: needs (hunger, energy, happy, clean), volume, brightness, Feed, Clean, Nap, Play, Clock, To-do, Focus, Talk, and Phone app / Set up Wi-Fi.
 - Dark room or late night: it falls asleep. Left alone for a while: a calm clock face.
 - Feed it for a snack scene (rice ball or cookie, with bites and crumbs). Clean it for a bath scene (shower, bubbles, a shake).
 - Play: rock-paper-scissors, a reflex game, a magic 8-ball, and Music (internet radio with headphones and a little dance).
@@ -42,13 +42,17 @@ A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi 
 
 Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs entirely on the cube: no internet, no account, nothing sent anywhere. Speak clearly from about an arm's length away.
 
-**Phone app**: with Mochi on your Wi-Fi, open `http://mochi.local` (or the address shown at the top of Mochi's menu) on a phone on the same network. Feed, clean, nap, play, music, emotions, timers, alarm, reminders, to-dos, birthdays, eye colour and shape, and sending Mochi a message.
+**Wi-Fi, with no typing into code**: the first time, Mochi opens its own Wi-Fi called `Mochi-setup` and shows a code on its screen. Scan the code with your phone camera to join it, a page opens, pick your home Wi-Fi and type its password there. Mochi remembers it. To change it later: menu > Phone app > Change Wi-Fi. If Mochi can't reach its Wi-Fi for 25 seconds, it opens `Mochi-setup` again by itself.
+
+**AI keys**: on the same setup page (or the phone app's "Wi-Fi and AI keys" link), paste a free [Groq key](https://console.groq.com/keys) for voice and chat and a free [Gemini key](https://aistudio.google.com/apikey) for the camera. Mochi keeps them, checks that they work, and the page only ever shows their last 4 characters.
+
+**Phone app**: hold the screen for the menu and tap **Phone app** (top right). Mochi shows a code to scan and its address, like `http://192.168.1.23` (or try `http://mochi.local`). Your phone has to be on the same Wi-Fi. From the app: feed, clean, nap, play, music, emotions, timers, alarm, reminders, to-dos, birthdays, eye colour and shape, and sending Mochi a message.
 
 ## Folders
 
 | Folder | What is in it |
 | --- | --- |
-| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its four voices (`src/voices/`), the radio audio output, and `partitions.csv` |
+| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its Wi-Fi and AI keys page (`mochi_setup_page.h`), its four voices (`src/voices/`), the radio audio output, and `partitions.csv` |
 | `firmware/mochi_ears_setup/` | A one-time sketch that puts the speech models on the cube |
 | `voice/` | How Mochi's voice was made: neural text-to-speech reshaped into a baby-robot voice |
 | `simulator/` | A desktop simulator that runs the firmware without the cube, with scripted checks |
@@ -69,7 +73,7 @@ You need an M5Stack CoreS3 or CoreS3 Lite and a USB-C cable. No soldering.
 6. **Mochi**: open `firmware/mochi/mochi.ino`, set **Tools > Partition Scheme > Custom** (it uses `partitions.csv` next to the sketch), and upload. Keep "Custom" for every later upload.
 
 **Your settings** are at the top of `mochi.ino`:
-- `WIFI_NAME`, `WIFI_PASS`: your Wi-Fi (Mochi remembers it after the first time, so you can blank them out again). The ESP32-S3 only sees 2.4 GHz Wi-Fi.
+- `WIFI_NAME`, `WIFI_PASS`: optional. Leave them empty and set up Wi-Fi from your phone instead (see above). The ESP32-S3 only sees 2.4 GHz Wi-Fi.
 - `TIMEZONE`, `WEATHER_LAT`, `WEATHER_LON`: your time zone and city, for the clock and weather.
 - `MOCHI_VOICE`: 0 classic, 1 toddler, 2 soft, 3 bouncy.
 - `S`: face size.
@@ -85,7 +89,9 @@ make          # builds the firmware against stand-in libraries and runs the chec
 make night    # an overnight run: sleep, alarm, reminders
 ```
 
-It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, and the voice-command flow.
+It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, the voice-command flow, Wi-Fi setup (hotspot, setup page, wrong and right passwords, the phone app screen) and the AI keys.
+
+**Serial monitor** (115200 baud) shows what Mochi is doing: `[wifi] ...` lines say which network it is joining, why a join failed, and the phone app's address; `[ears] ...` says whether voice commands are ready; `[keys] ...` says whether the AI keys work.
 
 ## Voice
 
@@ -103,7 +109,7 @@ Mochi has four voices. Compare them in `extras/mochi-voice-picker.html` (downloa
 - `setEmo(E_THINK, 0)` while waiting for an answer, with `talk(SND_THINK)` or `talk(SND_GOODQ)` to fill the wait.
 - `setEmo(E_TALK, 0)` while the answer plays. Set `chatMouth` from 0 to 1 with the loudness of the audio, and back to -1 when it ends.
 - `SND_DUNNO` and `SND_BYE` are there for "I don't know" and goodbye.
-- Keep API keys in `firmware/mochi/secrets.h`. Git ignores that file, so the key stays off GitHub.
+- AI keys: `groqKey()` and `geminiKey()` return the keys pasted on the setup page. For development you can instead put `#define GROQ_API_KEY "gsk_..."` and `#define GEMINI_API_KEY "AIza..."` in `firmware/mochi/secrets.h`; keys pasted on the phone win. Git ignores `secrets.h`, so keys stay off GitHub.
 
 ## How the voice was made
 

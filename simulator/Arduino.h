@@ -17,7 +17,7 @@ struct String { std::string s;
   unsigned length()const{return s.size();} void remove(unsigned i){ if(i<s.size()) s.erase(i); } const char* c_str()const{return s.c_str();}
   char operator[](unsigned i)const{return s[i];}
   String& operator+=(const String&o){s+=o.s;return *this;} String& operator+=(char c){s+=c;return *this;} String& operator+=(const char*c){s+=c;return *this;}
-  bool operator==(const String&o)const{return s==o.s;} bool operator==(const char*o)const{return s==o;}
+  bool operator==(const String&o)const{return s==o.s;} bool operator==(const char*o)const{return s==o;} bool operator!=(const String&o)const{return s!=o.s;} bool operator!=(const char*o)const{return s!=o;}
   int indexOf(char c,unsigned from=0)const{auto p=s.find(c,from);return p==std::string::npos?-1:(int)p;}
   int indexOf(const char*c,unsigned from=0)const{auto p=s.find(c,from);return p==std::string::npos?-1:(int)p;}
   String substring(unsigned a,unsigned b)const{return String(s.substr(a,b-a));} String substring(unsigned a)const{return String(s.substr(a));}

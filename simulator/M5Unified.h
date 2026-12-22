@@ -1,7 +1,7 @@
 #pragma once
 #include "Arduino.h"
 #include <vector>
-namespace fonts { struct F{int px;}; extern F FreeSerifBold12pt7b, FreeSerifBold9pt7b, Font2, FreeSerif12pt7b, FreeSerifBold18pt7b, FreeSerifBold24pt7b, Font0; }
+namespace fonts { struct F{int px;}; extern F FreeSerifBold12pt7b, FreeSerifBold9pt7b, Font2, FreeSerif12pt7b, FreeSerifBold18pt7b, FreeSerifBold24pt7b, Font0, FreeSansBold9pt7b; }
 extern uint16_t FB[240][320];
 struct Canvas { int w=320,h=240; const fonts::F* f=nullptr; float ts=1; uint16_t tc=0xFFFF;
  Canvas(void*){} void* getBuffer(){return FB;} void setPsram(bool){} void createSprite(int a,int b){w=a;h=b;}
@@ -20,6 +20,8 @@ struct Canvas { int w=320,h=240; const fonts::F* f=nullptr; float ts=1; uint16_t
  int textWidth(const char*s){ return (int)(strlen(s)*fpx()*0.55f); }
  void drawString(const char*s,int x,int y){ int n=strlen(s),cw=(int)(fpx()*0.55f); for(int k=0;k<n;k++) if(s[k]!=' ') fillRect(x+k*cw+1,y+fpx()/5,cw-2,fpx()*3/5,tc); }
  void drawRightString(const char*s,int x,int y){ drawString(s,x-textWidth(s),y);} void drawCentreString(const char*s,int x,int y){ drawString(s,x-textWidth(s)/2,y);}
+ void qrcode(const char* t,int x,int y,int w,int){ unsigned h=2166136261u; for(const char*p=t;*p;p++) h=(h^(uint8_t)*p)*16777619u; int n=25,c=w/n; fillRect(x,y,w,w,0xFFFF);
+   for(int j=0;j<n;j++)for(int i=0;i<n;i++){ h=h*1103515245u+12345u; bool fin=(i<7&&j<7)||(i>=n-7&&j<7)||(i<7&&j>=n-7); int fi=i%(n-7),fj=j%(n-7); bool on=fin? (fi==0||fi==6||fj==0||fj==6||(fi>=2&&fi<=4&&fj>=2&&fj<=4)) : ((h>>16)&1); if(on) fillRect(x+i*c,y+j*c,c,c,0); } }
  void pushSprite(int,int){} };
 typedef Canvas M5Canvas;
 namespace m5 { struct touch_detail_t{ int16_t x=0,y=0; bool pr=false,wp=false,wr=false; bool isPressed()const{return pr;} bool wasPressed()const{return wp;} bool wasReleased()const{return wr;} bool wasClicked()const{return false;} };
@@ -42,4 +44,7 @@ struct Tch{ const m5::touch_detail_t& getDetail(){return SIM_T;} int getCount(){
 extern bool SIM_PWR; struct Btn{ bool wasClicked(){ bool r=SIM_PWR; SIM_PWR=false; return r;} };
 struct Cfg{}; struct M5_{ Disp Display; Spk Speaker; Mic_ Mic; Imu_ Imu; Rtc_ Rtc; Pow Power; Tch Touch; I2C In_I2C; Btn BtnPWR; Cfg config(){return {};} void begin(Cfg){} void update(){} };
 extern M5_ M5;
-struct Ser{ void begin(int){} template<class...A> void printf(const char*,A...){} }; extern Ser Serial;
+struct Ser{ void begin(int){} template<class...A> void printf(const char*,A...){} void println(const char*){} }; extern Ser Serial;
+struct ESP_{ uint32_t getFreeHeap(){return 180000;} uint32_t getFreePsram(){return 4000000;} }; inline ESP_ ESP;
+#define TFT_WHITE 0xFFFF
+#define TFT_BLACK 0x0000
