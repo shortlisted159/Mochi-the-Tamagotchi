@@ -4,7 +4,7 @@
 namespace fonts { struct F{int px;}; extern F FreeSerifBold12pt7b, FreeSerifBold9pt7b, Font2, FreeSerif12pt7b, FreeSerifBold18pt7b, FreeSerifBold24pt7b, Font0; }
 extern uint16_t FB[240][320];
 struct Canvas { int w=320,h=240; const fonts::F* f=nullptr; float ts=1; uint16_t tc=0xFFFF;
- Canvas(void*){} void setPsram(bool){} void createSprite(int a,int b){w=a;h=b;}
+ Canvas(void*){} void* getBuffer(){return FB;} void setPsram(bool){} void createSprite(int a,int b){w=a;h=b;}
  void px(int x,int y,uint16_t c){ if(x>=0&&x<w&&y>=0&&y<h) FB[y][x]=c; }
  void fillSprite(uint16_t c){ for(int y=0;y<h;y++)for(int x=0;x<w;x++)FB[y][x]=c; }
  void fillRect(int x,int y,int ww,int hh,uint16_t c){ for(int j=y;j<y+hh;j++)for(int i=x;i<x+ww;i++)px(i,j,c); }

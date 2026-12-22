@@ -4,14 +4,15 @@
 #   make night  overnight check (sleep, alarm, reminders)
 FW = ../firmware/mochi
 CXX ?= g++
-FLAGS = -std=gnu++17 -O1 -w -I.
+FLAGS = -std=gnu++17 -O1 -w -I. -DMOCHI_SIM
 
 all: sim
 	./sim
 
-mochi_impl.cpp: $(FW)/mochi.ino $(FW)/mochi_voice.h
+mochi_impl.cpp: $(FW)/mochi.ino $(FW)/mochi_voice.h $(FW)/mochi_face.h
 	cp $(FW)/mochi.ino mochi_impl.cpp
 	cp $(FW)/mochi_voice.h mochi_voice.h
+	cp $(FW)/mochi_face.h mochi_face.h
 
 sim: sim.cpp mochi_impl.cpp *.h
 	$(CXX) $(FLAGS) sim.cpp -o sim
@@ -23,6 +24,6 @@ gif: gif.cpp mochi_impl.cpp *.h
 	$(CXX) $(FLAGS) gif.cpp -o gif
 
 clean:
-	rm -f sim night gif mochi_impl.cpp mochi_voice.h *.ppm *.raw
+	rm -f sim night gif mochi_impl.cpp mochi_voice.h mochi_face.h *.ppm *.raw
 
 .PHONY: all clean

@@ -13,3 +13,4 @@ voice/out*/
 voice/v2_*/
 __pycache__/
 .DS_Store
+simulator/mochi_face.h

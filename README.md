@@ -6,6 +6,10 @@ A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi 
 | :---: | :---: | :---: |
 | ![Bath time](media/bath-time.gif) | ![Snack time](media/snack-time.gif) | ![Music time](media/music-time.gif) |
 
+**Faces:** kitten (left) and bun (right). Pick one in the phone app under Look > Face.
+
+![Mochi's faces](media/faces.gif)
+
 ## What Mochi does
 
 **On the cube**
@@ -44,7 +48,7 @@ Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs enti
 
 | Folder | What is in it |
 | --- | --- |
-| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its voice clips (`mochi_voice.h`), the radio audio output, and `partitions.csv` |
+| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its voice clips (`mochi_voice.h`), the radio audio output, and `partitions.csv` |
 | `firmware/mochi_ears_setup/` | A one-time sketch that puts the speech models on the cube |
 | `voice/` | How Mochi's voice was made: neural text-to-speech reshaped into a baby-robot voice |
 | `simulator/` | A desktop simulator that runs the firmware without the cube, with scripted checks |

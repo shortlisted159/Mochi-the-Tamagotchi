@@ -51,7 +51,7 @@ const char* const STATIONS[][2] = {
 // =======================================================================
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v3.2";
+const char* MOCHI_VERSION = "v4.0";
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
 // ---------------------------------------------------------------- types
@@ -63,7 +63,7 @@ struct Pose { float w, h, rt, rb, lt, tl, y, blush, mouth; uint8_t mt; uint32_t 
 enum Emo {
   E_IDLE, E_HAPPY, E_EXCITED, E_LOVE, E_LAUGH, E_CURIOUS, E_SURPRISED, E_SHY, E_BORED,
   E_SAD, E_ANGRY, E_SLEEPY, E_SLEEP, E_DIZZY, E_HUNGRY, E_WINK, E_EAT, E_YAWN, E_DOT,
-  E_SMUG, E_SCARED, E_CRYING, E_CONFUSED, E_FOCUS, E_PLAYALONE, E_BATH, E_VIBE, E_LISTEN, E_COUNT
+  E_SMUG, E_SCARED, E_CRYING, E_CONFUSED, E_FOCUS, E_PLAYALONE, E_BATH, E_VIBE, E_LISTEN, E_THINK, E_TALK, E_COUNT
 };
 enum Scene { SC_NONE, SC_BATH, SC_EAT, SC_DANCE };
 struct Spring { float x, v; };
@@ -136,11 +136,13 @@ const Pose POSES[E_COUNT] = {
   /* BATH      */ {76,  60, 32, 10, 0,   0,  -4,   1, 0.8,   M_SMILE, FX_HAPPYCL},
   /* VIBE      */ {76,  60, 32, 10, 0,   0,  -4, 0.5,   1,   M_SMILE, FX_HAPPYCL},
   /* LISTEN    */ {68,  98, 34, 34, 0,   0,  -8,   0,   0,   M_NONE,  0},
+  /* THINK     */ {70,  84, 26, 26, 0.1, 0,  -4,   0, 0.6,   M_FLAT,  0},
+  /* TALK      */ {72,  86, 28, 26, 0,   0,  -4, 0.4,   1,   M_CHOMP, 0},
 };
 const char* EMO_NAMES[E_COUNT] = {
   "idle", "happy", "excited", "love", "laugh", "curious", "surprised", "shy", "bored",
   "sad", "angry", "sleepy", "asleep", "dizzy", "hungry", "wink", "eating", "yawn", "dot",
-  "smug", "scared", "crying", "confused", "focus", "playing", "bathing", "vibing", "listening"
+  "smug", "scared", "crying", "confused", "focus", "playing", "bathing", "vibing", "listening", "thinking", "talking"
 };
 const Shape SHAPES[5] = {{1, 1, 1}, {1, 1, 9}, {0.82f, 1.15f, 9}, {1.22f, 0.8f, 1}, {1, 0.95f, 0.45f}};
 const char* SHAPE_NAMES[5] = {"rounded", "round", "pill", "wide", "square"};
@@ -176,6 +178,7 @@ uint32_t musicBarAt = 0;
 volatile bool micOn = false;                 // voice commands: the microphone has the speaker's wiring right now
 uint32_t eyeRGB = 0xFFC94D;
 uint8_t shapeIdx = 0;
+uint8_t faceStyle = 0;                // 0 kitten, 1 bun, 2 classic
 
 uint8_t volume = 60, brightness = 150;
 float hunger = 80, energy = 90, happiness = 80, cleanliness = 90, bond = 20;
@@ -340,6 +343,11 @@ int vn = 0;
 int clipQ[3];
 int clipN = 0;
 
+const int16_t* volatile speakBuf = nullptr;    // the sound playing now, so the mouth can follow it
+volatile uint32_t speakAt = 0, speakMs = 0;
+volatile size_t speakLen = 0;
+volatile int speakFrom = 0;                    // where the voice starts, after any chime
+
 void vClear() { vn = 0; clipN = 0; }
 void vRest(uint16_t ms) { if (vn < 96) vq[vn++] = Seg{0, 0, ms, 0, 0, 0}; }
 void vClip(int id) { if (id >= 0 && id < SND_COUNT && clipN < 3) clipQ[clipN++] = id; }
@@ -389,11 +397,15 @@ void vPlay() {
       b[len++] = (int16_t)(v * env * g.amp / 100.0f * 9000);
     }
   }
+  size_t voiceFrom = clipN ? len : len + 1;
   for (int c = 0; c < clipN; c++) {
     if (c > 0 || vn > 0) for (int k = 0; k < SR / 12 && (int)len < VMAX; k++) b[len++] = 0;   // tiny pause
     len = appendClip(b, len, clipQ[c]);
   }
-  if (len) M5.Speaker.playRaw(b, len, SR, false, 1, 0, true);
+  if (len) {
+    M5.Speaker.playRaw(b, len, SR, false, 1, 0, true);
+    speakBuf = b; speakLen = len; speakFrom = (int)voiceFrom; speakMs = len * 1000 / SR; speakAt = millis();
+  }
 }
 
 // say one voice line (a second one can follow, e.g. a yawn then "oh, hi!")
@@ -522,7 +534,7 @@ void saveState() {
   prefs.putFloat("ha", happiness); prefs.putFloat("cl", cleanliness);
   prefs.putFloat("bo", bond);
   prefs.putUChar("vol", volume); prefs.putUChar("bri", brightness);
-  prefs.putUInt("col", eyeRGB);  prefs.putUChar("shp", shapeIdx);
+  prefs.putUInt("col", eyeRGB);  prefs.putUChar("shp", shapeIdx); prefs.putUChar("face", faceStyle);
   prefs.putBool("alOn", alarmOn); prefs.putUChar("alH", alarmH); prefs.putUChar("alM", alarmM);
   prefs.putBool("wat", waterOn); prefs.putBool("str", stretchOn);
   uint32_t ep = nowEpoch();
@@ -542,6 +554,7 @@ void loadState() {
   volume = prefs.getUChar("vol", 60);  brightness = prefs.getUChar("bri", 150);
   if (prefs.getUChar("ver", 1) < 2) { volume = 60; prefs.putUChar("ver", 2); }   // quieter than v1
   eyeRGB = prefs.getUInt("col", 0xFFC94D); shapeIdx = prefs.getUChar("shp", 0) % 5;
+  faceStyle = prefs.getUChar("face", 0) % 3;
   alarmOn = prefs.getBool("alOn", false); alarmH = prefs.getUChar("alH", 7); alarmM = prefs.getUChar("alM", 0);
   waterOn = prefs.getBool("wat", false); stretchOn = prefs.getBool("str", false);
   bornEpoch = prefs.getUInt("born", 0);
@@ -916,7 +929,10 @@ void drawTimerPill(uint32_t now) {
   cv.drawCentreString(all.c_str(), W / 2, H - 23);
 }
 
+#include "mochi_face.h"      // the v4 faces (keep this file next to mochi.ino)
+
 void drawFace(uint32_t now) {
+  if (faceStyle != 2) { drawFaceNew(now); return; }
   const Pose& p = POSES[emo];
   cv.fillSprite(C_BG);
 
@@ -1981,6 +1997,7 @@ const char APP_HTML[] PROGMEM =
   "<section id=\"look\" class=\"hide\">\n"
   " <div class=\"card\"><h2>Eye color</h2><div class=\"row\" id=\"cols\"></div>\n"
   "  <div class=\"row\" style=\"margin-top:10px\"><input id=\"cc\" type=\"color\" value=\"#ffc94d\" style=\"width:60px;padding:4px\"><button onclick=\"setCol(v('cc'))\">Use this color</button></div></div>\n"
+  " <div class=\"card\"><h2>Face</h2><div class=\"grid\" id=\"faces\"></div></div>\n"
   " <div class=\"card\"><h2>Eye shape</h2><div class=\"grid\" id=\"shapes\"></div></div>\n"
   " <div class=\"card\"><h2>Sound and screen</h2>\n"
   "  <div class=\"bar\"><span>Volume</span><input id=\"vol\" type=\"range\" min=\"0\" max=\"255\" onchange=\"api('set?vol='+this.value)\"><span id=\"volv\"></span></div>\n"
@@ -1994,8 +2011,9 @@ const char APP_HTML[] PROGMEM =
   "\n"
   "<script>\n"
   "const $=id=>document.getElementById(id), v=id=>$(id).value;\n"
-  "const MOODS=[\"happy\",\"excited\",\"love\",\"laugh\",\"curious\",\"surprised\",\"shy\",\"bored\",\"sad\",\"angry\",\"sleepy\",\"dizzy\",\"hungry\",\"wink\",\"yawn\",\"smug\",\"scared\",\"crying\",\"confused\",\"playing\"];\n"
+  "const MOODS=[\"happy\",\"excited\",\"love\",\"laugh\",\"curious\",\"surprised\",\"shy\",\"bored\",\"sad\",\"angry\",\"sleepy\",\"dizzy\",\"hungry\",\"wink\",\"yawn\",\"smug\",\"scared\",\"crying\",\"confused\",\"playing\",\"thinking\",\"talking\"];\n"
   "const COLS=[[\"#ffc94d\",\"Warm yellow\"],[\"#e2d7ff\",\"Lavender\"],[\"#8ff0d0\",\"Mint\"],[\"#ff9ec7\",\"Pink\"],[\"#8fd3ff\",\"Sky\"],[\"#ffffff\",\"White\"]];\n"
+  "const FACES=[\"kitten\",\"bun\",\"classic\"];\n"
   "const SHAPES=[\"rounded\",\"round\",\"pill\",\"wide\",\"square\"];\n"
   "let S={};\n"
   "document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{\n"
@@ -2006,6 +2024,7 @@ const char APP_HTML[] PROGMEM =
   "function el(tag,txt,cls){const e=document.createElement(tag);if(txt!=null)e.textContent=txt;if(cls)e.className=cls;return e}\n"
   "$('moods').append(...MOODS.map(m=>{const b=el('button',m);b.onclick=()=>api('emo?e='+m);return b}));\n"
   "$('cols').append(...COLS.map(([c,n])=>{const b=el('button','','sw');b.style.background=c;b.title=n;b.setAttribute('aria-label',n);b.dataset.c=c;b.onclick=()=>setCol(c);return b}));\n"
+  "$('faces').append(...FACES.map((s,i)=>{const b=el('button',s);b.dataset.i=i;b.onclick=()=>api('set?face='+i);return b}));\n"
   "$('shapes').append(...SHAPES.map((s,i)=>{const b=el('button',s);b.dataset.i=i;b.onclick=()=>api('set?shape='+i);return b}));\n"
   "function setCol(c){api('set?color='+c.replace('#',''))}\n"
   "function setAlarm(on){const [h,m]=v('al').split(':');api('alarm?on='+on+'&h='+(+h)+'&m='+(+m))}\n"
@@ -2029,6 +2048,7 @@ const char APP_HTML[] PROGMEM =
   " if(document.activeElement!==$('bri')){$('bri').value=S.bri;} $('briv').textContent=S.bri;\n"
   " $('wat').classList.toggle('on',!!S.water);$('str').classList.toggle('on',!!S.stretch);\n"
   " document.querySelectorAll('.sw').forEach(b=>b.classList.toggle('on',b.dataset.c.toLowerCase()==('#'+S.color).toLowerCase()));\n"
+  " document.querySelectorAll('#faces button').forEach(b=>b.classList.toggle('on',+b.dataset.i===S.face));\n"
   " document.querySelectorAll('#shapes button').forEach(b=>b.classList.toggle('on',+b.dataset.i===S.shape));\n"
   " $('todos').replaceChildren(...S.todos.map((t,i)=>{const li=el('li',null,t.d?'done':'');const c=el('button',t.d?'Undo':'Done','x');c.onclick=()=>api('todo?tog='+i);const x=el('button','Remove','x');x.onclick=()=>api('todo?del='+i);li.append(el('span',t.t),c,x);return li}));\n"
   " $('bdays').replaceChildren(...S.bdays.map((b,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('bday?del='+i);li.append(el('span',b.n+'  |  '+b.d+'/'+b.m),x);return li}));\n"
@@ -2059,7 +2079,7 @@ void sendState() {
   j += "\"hunger\":" + String(hunger, 0) + ",\"energy\":" + String(energy, 0) + ",\"happy\":" + String(happiness, 0);
   j += ",\"clean\":" + String(cleanliness, 0) + ",\"bond\":" + String(bond, 0);
   j += ",\"vol\":" + String(volume) + ",\"bri\":" + String(brightness);
-  j += ",\"color\":\"" + String(col) + "\",\"shape\":" + String(shapeIdx);
+  j += ",\"color\":\"" + String(col) + "\",\"shape\":" + String(shapeIdx) + ",\"face\":" + String(faceStyle);
   j += ",\"timer\":" + String(left) + ",\"focus\":" + String(focusOn ? 1 : 0);
   j += ",\"alarmOn\":" + String(alarmOn ? 1 : 0) + ",\"alarmH\":" + String(alarmH) + ",\"alarmM\":" + String(alarmM);
   j += ",\"water\":" + String(waterOn ? 1 : 0) + ",\"stretch\":" + String(stretchOn ? 1 : 0);
@@ -2119,6 +2139,7 @@ void setupServer() {
     if (server.hasArg("vol")) { volume = constrain(server.arg("vol").toInt(), 0, 255); M5.Speaker.setVolume(volume); talk(SND_HEE); }
     if (server.hasArg("bri")) { brightness = constrain(server.arg("bri").toInt(), 20, 255); M5.Display.setBrightness(brightness); }
     if (server.hasArg("color")) { eyeRGB = strtoul(server.arg("color").c_str(), nullptr, 16) & 0xFFFFFF; C_EYE = rgbTo565(eyeRGB); goFace(); setEmo(E_HAPPY, 1500); }
+    if (server.hasArg("face")) { faceStyle = constrain(server.arg("face").toInt(), 0, 2); goFace(); setEmo(E_HAPPY, 1500); }
     if (server.hasArg("shape")) { shapeIdx = constrain(server.arg("shape").toInt(), 0, 4); goFace(); setEmo(E_SURPRISED, 600); }
     if (server.hasArg("water")) { waterOn = server.arg("water").toInt(); lastWater = millis(); }
     if (server.hasArg("stretch")) { stretchOn = server.arg("stretch").toInt(); lastStretch = millis(); }
