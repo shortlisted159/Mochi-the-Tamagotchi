@@ -48,10 +48,11 @@ Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs enti
 
 | Folder | What is in it |
 | --- | --- |
-| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its voice clips (`mochi_voice.h`), the radio audio output, and `partitions.csv` |
+| `firmware/mochi/` | The Mochi sketch: `mochi.ino`, its faces (`mochi_face.h`), its four voices (`src/voices/`), the radio audio output, and `partitions.csv` |
 | `firmware/mochi_ears_setup/` | A one-time sketch that puts the speech models on the cube |
 | `voice/` | How Mochi's voice was made: neural text-to-speech reshaped into a baby-robot voice |
 | `simulator/` | A desktop simulator that runs the firmware without the cube, with scripted checks |
+| `extras/mochi-voice-picker.html` | A page to compare the four voices |
 | `extras/mochi-sound-board.html` | A page that plays every Mochi sound, to listen to them all |
 | `media/` | GIFs and screenshots from the simulator |
 
@@ -70,6 +71,7 @@ You need an M5Stack CoreS3 or CoreS3 Lite and a USB-C cable. No soldering.
 **Your settings** are at the top of `mochi.ino`:
 - `WIFI_NAME`, `WIFI_PASS`: your Wi-Fi (Mochi remembers it after the first time, so you can blank them out again). The ESP32-S3 only sees 2.4 GHz Wi-Fi.
 - `TIMEZONE`, `WEATHER_LAT`, `WEATHER_LON`: your time zone and city, for the clock and weather.
+- `MOCHI_VOICE`: 0 classic, 1 toddler, 2 soft, 3 bouncy.
 - `S`: face size.
 - `STATIONS`: radio stations (any `http://` MP3 stream).
 
@@ -86,6 +88,24 @@ make night    # an overnight run: sleep, alarm, reminders
 It needs only `g++` (C++17). The checks cover taps, the menu, games, sounds, the bath, snack and music scenes, and the voice-command flow.
 
 ## Voice
+
+Mochi has four voices. Compare them in `extras/mochi-voice-picker.html` (download it and open it in a browser), then change `MOCHI_VOICE` at the top of `mochi.ino` and upload.
+
+| Number | Voice | Sounds like |
+| --- | --- | --- |
+| 0 | classic | The original baby robot |
+| 1 | toddler | Softer and rounder, little-kid words, no robot sounds |
+| 2 | soft | The lowest and breathiest |
+| 3 | bouncy | Bright and playful, a hint of robot |
+
+## Live chat hooks
+
+- `setEmo(E_THINK, 0)` while waiting for an answer, with `talk(SND_THINK)` or `talk(SND_GOODQ)` to fill the wait.
+- `setEmo(E_TALK, 0)` while the answer plays. Set `chatMouth` from 0 to 1 with the loudness of the audio, and back to -1 when it ends.
+- `SND_DUNNO` and `SND_BYE` are there for "I don't know" and goodbye.
+- Keep API keys in `firmware/mochi/secrets.h`. Git ignores that file, so the key stays off GitHub.
+
+## How the voice was made
 
 See [`voice/README.md`](voice/README.md). In short: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) speaks each line, the [WORLD vocoder](https://github.com/mmorise/World) (via `pyworld`) makes it smaller, rounder and bouncier, and the result is stored in the firmware as 16 kHz 8-bit mu-law clips.
 

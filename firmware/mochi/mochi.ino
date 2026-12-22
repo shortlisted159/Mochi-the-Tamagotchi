@@ -24,7 +24,6 @@
 #include <HTTPClient.h>
 #include <time.h>
 #include <esp_sntp.h>
-#include "mochi_voice.h"     // Mochi's recorded voice lines (keep this file next to mochi.ino)
 #include <atomic>
 #include <AudioFileSourceICYStream.h>   // music: install "ESP8266Audio" by Earle F. Philhower in the Library Manager
 #include <AudioFileSourceBuffer.h>
@@ -40,6 +39,11 @@ const char* TIMEZONE    = "IST-5:30";   // India time
 const float WEATHER_LAT = 12.97f;       // Bengaluru; change for another city
 const float WEATHER_LON = 77.59f;
 const float S           = 1.35f;        // face size (1.0 small, 1.5 big)
+// Mochi's voice: 0 classic, 1 toddler, 2 soft, 3 bouncy. Change the number and upload again.
+// Listen to them all first: extras/mochi-voice-picker.html
+#ifndef MOCHI_VOICE
+#define MOCHI_VOICE 0
+#endif
 // Radio stations for music: a name and an http:// MP3 stream address. Add your own the same way.
 const char* const STATIONS[][2] = {
   {"Chill (SomaFM Groove Salad)", "http://ice1.somafm.com/groovesalad-128-mp3"},
@@ -49,9 +53,10 @@ const char* const STATIONS[][2] = {
   {"FIP (eclectic)",              "http://icecast.radiofrance.fr/fip-midfi.mp3"},
 };
 // =======================================================================
+#include "mochi_voice.h"     // loads the voice chosen above from src/voices
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.0";
+const char* MOCHI_VERSION = "v4.1";
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
 // ---------------------------------------------------------------- types
@@ -469,6 +474,7 @@ void emoVoice(Emo e) {
     case E_BATH: talk(SND_AHH); break;
     case E_VIBE: talk(SND_LALA); break;
     case E_LISTEN: talk(SND_LISTEN); break;
+    case E_THINK: talk(random(0, 2) ? SND_THINK : SND_GOODQ); break;
     default: break;
   }
 }

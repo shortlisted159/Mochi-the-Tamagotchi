@@ -1,5 +1,5 @@
 # Mochi's cute voice, v2: Kokoro neural TTS -> WORLD vocoder (pitch, voice size and timing shaped separately)
-import sys, os, json, numpy as np, soundfile as sf, pyworld as pw
+import sys, os, re, json, numpy as np, soundfile as sf, pyworld as pw
 from scipy.signal import resample_poly, butter, sosfilt
 FS = 24000; FP = 5.0                      # sample rate of the TTS, WORLD frame period in ms
 P = "ph:"
@@ -17,6 +17,10 @@ VOICES = {   # alpha = voice size (formant shift), median = average pitch Hz, ex
   "bx_low":  dict(alpha=1.16, median=370, expand=1.9, tempo=1.0, robot=0, baby=dict(cs=1.0, glow=.12, mech=.30, cap=650, sm=0, apk=.85)),
   "bx":      dict(alpha=1.20, median=410, expand=1.9, tempo=1.0, robot=0, baby=dict(cs=1.0, glow=.12, mech=.30, cap=720, sm=0, apk=.85)),
   "bx_high": dict(alpha=1.25, median=450, expand=1.9, tempo=1.0, robot=0, baby=dict(cs=1.0, glow=.12, mech=.30, cap=780, sm=0, apk=.85)),
+  # v4 options. mix = which Kokoro voices are blended, kid = little-kid speech (r becomes w, th becomes f)
+  "toddler": dict(alpha=1.24, median=385, expand=1.7, tempo=.90, robot=0, mix=dict(af_heart=.5, zf_xiaoyi=.5), kid=True, baby=dict(cs=1.0, glow=.05, mech=0, cap=640, sm=0, apk=.95)),
+  "soft":    dict(alpha=1.20, median=345, expand=1.6, tempo=.92, robot=0, mix=dict(af_heart=.6, af_nicole=.4), kid=True, baby=dict(cs=1.0, glow=.06, mech=.18, cap=580, sm=0, apk=1.0)),
+  "bouncy":  dict(alpha=1.22, median=420, expand=2.0, tempo=1.02, robot=0, mix=dict(af_bella=.5, jf_nezumi=.5), kid=False, baby=dict(cs=1.0, glow=.10, mech=.25, cap=700, sm=0, apk=.85)),
   "bot_light":  dict(alpha=1.3, median=520, expand=1.4, tempo=1.05, robot=0, rb=dict(quant=.6, voc=.4, crush=.10, ring=.0, mech=.8)),
   "bot":        dict(alpha=1.3, median=520, expand=1.4, tempo=1.05, robot=0, rb=dict(quant=1., voc=.65, crush=.18, ring=.12, mech=1.)),
   "bot_full":   dict(alpha=1.3, median=520, expand=1.4, tempo=1.05, robot=0, rb=dict(quant=1., voc=.88, crush=.28, ring=.22, mech=1.2)),
@@ -94,10 +98,19 @@ CLIPS = [
  ("FXSHAKE","Shake off","Sound: shaking off water", "","fxshake",{}),
  ("FXCRUNCH","Crunch","Sound: a crunchy bite", "","fxcrunch",{}),
  ("FXBOING","Boing","Sound: food drops in", "","fxboing",{}),
+ # live chat: play THINK or GOODQ while the answer is on its way
+ ("THINK","Hmm, let me think","Chat: waiting for the answer", "Hmm, let me think!","nat",{}),
+ ("GOODQ","Ooh, good question","Chat: waiting for the answer", "Ooh, good question!","nat",{}),
+ ("DUNNO","I don't know","Chat: no answer", "Umm... I don't know!","nat",{}),
+ ("BYE","Bye bye","Chat: goodbye", "Bye bye! See you soon!","nat",{}),
 ]
 TTS_SRC = sorted({c[3] for c in CLIPS if c[3]} | {P+"mˈoʊtʃi", P+"hˈiː", P+"fwˈɑː", "Waaah!", P+"hˈɪk", P+"sˌoʊ nˈaɪs!"})
 # ---------------------------------------------------------------- TTS cache (load the model once)
-def tts_cache(voice="af_heart"):
+VOWELS = "iɪeɛæaɑɒɔoʊuʌəɚɝɜᵻAIOWYQ"
+def kid_speech(p):
+    p = re.sub("ɹ(?=[ˈˌ]?[" + VOWELS + "])", "w", p).replace("ɹ", "").replace("θ", "f").replace("ð", "d")
+    return re.sub(r"(?<=[sk])l", "w", p)
+def tts_cache(voice="af_heart", mix=None, kid=False):
     path = f"tts_{voice}.npz"
     have = dict(np.load(path)) if os.path.exists(path) else {}
     need = [t for t in TTS_SRC if t not in have]
@@ -105,9 +118,15 @@ def tts_cache(voice="af_heart"):
         from kokoro_onnx import Kokoro
         md = os.environ.get("KOKORO_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
         K = Kokoro(os.path.join(md, "kokoro.onnx"), os.path.join(md, "voices.bin"))
+        if mix:
+            vb = np.load(os.path.join(md, "voices.bin")); style = sum(vb[k] * w for k, w in mix.items()).astype(np.float32)
         for t in need:
             ph = t.startswith(P)
-            x, sr = K.create(t[3:] if ph else t, voice=voice, speed=1.0, lang="en-us", is_phonemes=ph)
+            if mix:
+                p = t[3:] if ph else K.tokenizer.phonemize(t, "en-us")
+                if t.startswith("Hmm"): p = p.replace("həm", "hˈm")
+                x, sr = K.create(kid_speech(p) if kid else p, voice=style, speed=1.0, is_phonemes=True)
+            else: x, sr = K.create(t[3:] if ph else t, voice=voice, speed=1.0, lang="en-us", is_phonemes=ph)
             assert sr == FS; have[t] = np.asarray(x, dtype=np.float64); print("tts", t, flush=True)
         np.savez(path, **have)
     return have
@@ -415,7 +434,7 @@ def finish(y):
 if __name__ == "__main__":
     vname = sys.argv[1] if len(sys.argv) > 1 else "cute"; out = sys.argv[2] if len(sys.argv) > 2 else "v2_" + vname
     only = sys.argv[3].split(",") if len(sys.argv) > 3 else None
-    V = VOICES[vname]; cache = tts_cache(); env = nasal_env(cache); os.makedirs(out, exist_ok=True); meta = []
+    V = VOICES[vname]; cache = tts_cache(vname, V["mix"], V["kid"]) if "mix" in V else tts_cache(); env = nasal_env(cache); os.makedirs(out, exist_ok=True); meta = []
     for cid, label, desc, src, mode, o in CLIPS:
         if only and cid not in only: continue
         y = render(V, cid, src, mode, o, cache, env)
