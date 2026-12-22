@@ -312,5 +312,21 @@ int main(){
     check(scene==SC_EAT && hunger>70,"\"can I give you a snack?\" ends with Mochi eating");
     idle(6000); clearKey(K_GROQ); SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????"; SIM_GROQ_ACTION="none";
   }
+  // ---- little habits (v4.4)
+  { SIM_PROX=10; SIM_LIGHT=300; SIM_RTC.time.hours=14; if (sleeping) { sleeping=false; sleepWhy=SW_NONE; } musicStop(); alarmRinging=false; mochiTimerEnd=0; focusOn=false; goFace(); idle(4000); emoUntil=0; hunger=energy=happiness=cleanliness=90;
+    float hp=happiness=60; SIM_PROX=200; idle(250); SIM_PROX=10; idle(250);
+    check(emo==E_LOVE && listenState==LS_IDLE && happiness>hp+4,"a quick pass of the hand is a pat, not a request to listen");
+    idle(4000); emoUntil=0; SIM_PROX=200; idle(900); check(listenState!=LS_IDLE,"holding the hand there still means listen"); SIM_PROX=10; listenCancel(); idle(3500); emoUntil=0;
+    SIM_UP=-1; idle(400); check(!flipped,"a quick flip is ignored"); idle(1500); check(flipped && bubbleText=="I'm upside down!","upside down: Mochi notices"); snap("h1_flipped");
+    idle(8000); check(bubbleText=="other way up, please","still upside down: Mochi complains again");
+    SIM_UP=1; idle(400); check(!flipped && bubbleText=="phew. thank you!","turned back: Mochi says thank you"); idle(4000); emoUntil=0;
+    weatherCode=0; tempC=28; goFace(); emo=E_IDLE; emoUntil=0; g_ms+=(20000-(g_ms%80000)%20000); while((g_ms/20000)%4!=1) g_ms+=20000; int seen=0; for(int k=0;k<60;k++){ interact(); idle(100); if(shadesOn(g_ms)) seen++; } check(seen>10,"sunglasses on a clear day"); emoUntil=0; emo=E_IDLE; nextMicro=g_ms+20000; idle(300); snap("h2_shades");
+    faceStyle=2; idle(500); snap("h3_shades_classic"); faceStyle=1; idle(500); snap("h4_shades_bun"); faceStyle=0; SIM_RTC.time.hours=20; check(!sunny(),"no sunglasses in the evening"); SIM_RTC.time.hours=14; weatherCode=61; check(!sunny() && rainy(),"no sunglasses in the rain"); weatherCode=3;
+    lonelyDay=-1; lonelyAt=0; goFace(); g_ms+=LONELY_MS-60000; idle(200); check(lonelyN==0,"under two hours alone: quiet"); g_ms+=61000; idle(300); check(lonelyN==1 && view==V_FACE && bubbleText=="anyone there?","two hours alone: Mochi calls out"); snap("h5_lonely");
+    idle(5000); idle(6500); check(lonelyN==1 && view==V_CLOCK,"then goes back to the clock and doesn't nag"); g_ms+=LONELY_MS; idle(300); g_ms+=LONELY_MS; idle(300); g_ms+=LONELY_MS; idle(300); check(lonelyN==3,"three calls a day at most");
+    goFace(); idle(500); SIM_RTC.time.hours=1; SIM_LIGHT=0; goSleep(SW_NIGHT); idle(1000); SIM_RTC.date.date=22; SIM_RTC.time.hours=7; idle(6000); check(sleeping,"7 AM in a dark room: Mochi lets you sleep");
+    SIM_LIGHT=300; idle(2000); check(sleeping,"a flash of light isn't morning"); idle(2500); check(!sleeping && mornDay==22,"the curtains open: good morning"); snap("h6_morning");
+    bubbleText=""; idle(5000); check(!bubbleText.startsWith("good"),"only once a day"); SIM_RTC.time.hours=14; SIM_RTC.date.date=21; interact();
+  }
   printf("\n%d failures\n",fails); return fails;
 }

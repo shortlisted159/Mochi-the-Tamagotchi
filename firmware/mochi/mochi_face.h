@@ -415,6 +415,7 @@ void drawFaceNew(uint32_t now) {
   if (introDone && !musicOn) {
     if (!sleeping && isBirthdayToday(nullptr)) drawPartyHat((int)cx, max(50, topY + 14));
     else if (rainy() && (now / 20000) % 3 == 0 && !sleeping) drawUmbrella((int)eR + 30, max(60, topY + 10));
+    else if (shadesOn(now)) drawShades((int)eL, (int)eR, icy + (bun ? 8 : 12), bun ? 86 : 100, bun ? 46 : 60);
   }
   if (emo == E_SLEEP) {
     cv.setFont(&fonts::FreeSerifBold12pt7b);

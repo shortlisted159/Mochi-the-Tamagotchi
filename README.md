@@ -22,6 +22,13 @@ A small, cute desk pet that lives on an **M5Stack CoreS3 / CoreS3 Lite**. Mochi 
 - Timers, a 25 + 5 focus timer, a daily alarm, water and stretch reminders, birthday reminders.
 - Nearly 30 emotions, from happy and shy to smug, dizzy and crying.
 
+**Little habits**
+- Pass your hand quickly over the sensor under the screen: that's a pat, and it purrs. Hold your hand there and it listens instead.
+- Turn it upside down and it complains until you turn it back. Then it says thank you.
+- After a night's sleep it says good morning once, when light comes into the room. A dark bedroom stays quiet until 11.
+- Left alone for two hours in the daytime it calls out, three times a day at most (`LONELY_MS` in `mochi.ino`).
+- On clear days, now and then, sunglasses.
+
 **Voice commands** (hold your hand in front of Mochi's chin, or menu > Talk, and wait for "yes?")
 
 | Say | Mochi |

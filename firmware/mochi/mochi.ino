@@ -74,7 +74,8 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.3";
+const char* MOCHI_VERSION = "v4.4";
+const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
 // ---------------------------------------------------------------- types
@@ -184,7 +185,7 @@ WebServer server(80);
 int W = 320, H = 240;
 
 uint16_t C_BG, C_EYE, C_WHITE, C_PINK, C_HEART, C_TONGUE, C_TEAR, C_DIM, C_INK, C_PANEL,
-         C_TRACK, C_HAT1, C_HAT2, C_UMB, C_WATER, C_FOAM, C_NORI, C_COOKIE, C_CHIP, C_HP, C_HP2;
+         C_TRACK, C_HAT1, C_HAT2, C_UMB, C_WATER, C_FOAM, C_NORI, C_COOKIE, C_CHIP, C_HP, C_HP2, C_SHADE, C_SHINE;
 Scene scene = SC_NONE;                 // little shows: bath time, snack time
 uint32_t sceneT0 = 0, biteAt = 0;
 uint8_t sceneStep = 0, foodKind = 0, bites = 0;
@@ -235,6 +236,7 @@ uint32_t lastNearEnd = 0, darkSince = 0, brightSince = 0, lastSensor = 0;
 // intro, bubble, message
 uint32_t introT0 = 0;
 bool introDone = false;
+int mornDay = -1;            // the last day Mochi said good morning
 float eyeFade = 0;
 String bubbleText = "";
 uint32_t bubbleUntil = 0;
@@ -689,7 +691,7 @@ void stopAlarm() {
   alarmRinging = false;
   M5.Speaker.setVolume(volume);
   setEmo(E_HAPPY, 2000);
-  say("good morning!", 2500);
+  mornDay = nowClock().d; say("good morning!", 2500);
   interact();
 }
 void feed() { hunger = clamp100(hunger + 35); happiness = clamp100(happiness + 5); bond = clamp100(bond + 1); goFace(); startScene(SC_EAT); }
@@ -1085,6 +1087,7 @@ void wifiTick(uint32_t now) {
     }
   }
 }
+bool sunny() { Clock c = nowClock(); return (weatherCode == 0 || weatherCode == 1) && c.h >= 9 && c.h < 17; }
 bool rainy() { return (weatherCode >= 51 && weatherCode <= 67) || (weatherCode >= 80 && weatherCode <= 82) || weatherCode >= 95; }
 
 // =====================================================================
@@ -1114,6 +1117,16 @@ void drawNightcap(int x, int y) {
   cv.fillTriangle(x - 34, y, x + 34, y, x + 46, y - 26, C_UMB);
   cv.fillRoundRect(x - 38, y - 4, 76, 10, 5, C_WHITE);
   cv.fillCircle(x + 50, y - 24, 7, C_WHITE);
+}
+void drawShades(int lxe, int rxe, int y, int w, int h) {   // sunglasses for clear days, slid down so the eyes peek over
+  int g[2] = {lxe - w / 2, rxe - w / 2};
+  cv.fillRoundRect(g[0] - 6, y - h / 2, rxe - lxe + w + 12, 9, 4, C_SHADE);                      // the bar and arms
+  cv.fillRoundRect(g[0] - 6, y - h / 2, rxe - lxe + w + 12, 3, 1, C_SHINE);
+  for (int i = 0; i < 2; i++) {
+    cv.fillRoundRect(g[i] - 2, y - h / 2 - 1, w + 4, h + 3, h / 3, C_SHINE);                    // thin gold rim
+    cv.fillRoundRect(g[i], y - h / 2 + 1, w, h - 1, h / 3, C_SHADE);
+    cv.fillTriangle(g[i] + 14, y - h / 2 + 8, g[i] + 30, y - h / 2 + 8, g[i] + 12, y + h / 2 - 12, C_SHINE);
+  }
 }
 void drawUmbrella(int x, int y) {
   cv.fillArc(x, y, 0, 52, 180, 360, C_UMB);
@@ -1243,6 +1256,7 @@ void drawTimerPill(uint32_t now) {
   cv.drawCentreString(all.c_str(), W / 2, H - 23);
 }
 
+bool shadesOn(uint32_t now);   // sunglasses, see "little habits"
 #include "mochi_face.h"      // the v4 faces (keep this file next to mochi.ino)
 
 void drawFace(uint32_t now) {
@@ -1283,6 +1297,7 @@ void drawFace(uint32_t now) {
   if (introDone && !musicOn) {
     if (!sleeping && isBirthdayToday(nullptr)) drawPartyHat(W / 2 - gap / 2 + lx, max(52, topY));
     else if (rainy() && (now / 20000) % 3 == 0) drawUmbrella(W / 2 + gap / 2 + 30 + lx, max(60, topY + 10));
+    else if (shadesOn(now)) drawShades(W / 2 - gap / 2 + lx, W / 2 + gap / 2 + lx, cy + 14, 104, 62);
   }
   if (p.fx & FX_ZZZ) {
     cv.setFont(&fonts::FreeSerifBold12pt7b);
@@ -2701,6 +2716,56 @@ void setupServer() {
 // =====================================================================
 //                               INTRO
 // =====================================================================
+// ---------------------------------------------------------------- little habits
+bool shadesOn(uint32_t now) { return !sleeping && emo == E_IDLE && listenState == LS_IDLE && sunny() && (now / 20000) % 4 == 1; }
+
+// Upside down: "up" is learned while Mochi sits still, so it works however the cube is stood on the desk.
+float upX = 0, upY = 0, upZ = 0;
+bool upKnown = false, flipped = false;
+uint32_t flipSince = 0, flipSaid = 0;
+void flipTick(float ax, float ay, float az, uint32_t now) {
+  float g = sqrtf(ax * ax + ay * ay + az * az);
+  if (g < 0.8f || g > 1.2f) { flipSince = 0; return; }                 // being moved: wait until it settles
+  ax /= g; ay /= g; az /= g;
+  if (!upKnown) { upX = ax; upY = ay; upZ = az; upKnown = true; return; }
+  float d = ax * upX + ay * upY + az * upZ;
+  if (d > 0.9f && !flipped) { upX += (ax - upX) * 0.02f; upY += (ay - upY) * 0.02f; upZ += (az - upZ) * 0.02f; }
+  bool canTalk = view == V_FACE && scene == SC_NONE && listenState == LS_IDLE && !alarmRinging;
+  if (d < -0.6f) {
+    if (!flipSince) flipSince = now;
+    if (!flipped && since(flipSince) > 900 && canTalk) {
+      flipped = true; flipSaid = now; interact();
+      if (sleeping) { sleeping = false; sleepWhy = SW_NONE; }
+      setEmo(E_SURPRISED, 1600); talk(SND_WHOA); say("I'm upside down!", 2200);
+    } else if (flipped && since(flipSaid) > 7000 && canTalk) {
+      flipSaid = now; setEmo(E_ANGRY, 1800); talk(SND_HMPH); say("other way up, please", 2200);
+    }
+  } else {
+    flipSince = 0;
+    if (flipped && d > 0.5f) { flipped = false; interact(); setEmo(E_HAPPY, 1800); talk(SND_THANKS); say("phew. thank you!", 2000); happiness = clamp100(happiness + 2); }
+  }
+}
+
+// Good morning: once a day, when light comes back after a night's sleep.
+bool sleptNight = false;
+void goodMorning(const Clock& c) {
+  mornDay = c.d; sleptNight = false;
+  if (sleeping) { sleeping = false; sleepWhy = SW_NONE; }
+  view = V_FACE; interact(); setEmo(E_EXCITED, 2600); talk(SND_YAWN, SND_HI);
+  say(rainy() ? "morning! take an umbrella" : (weatherCode == 0 || weatherCode == 1) ? "good morning! it's sunny" : "good morning!", 3500);
+}
+
+// Lonely: after two quiet hours in the daytime Mochi calls out, three times a day at most.
+uint32_t lonelyAt = 0;
+int lonelyDay = -1, lonelyN = 0;
+void lonelyTick(uint32_t now, const Clock& c) {
+  if (!c.ok || c.h < 10 || c.h >= 21 || sleeping || musicOn || alarmRinging || mochiTimerEnd || focusOn || listenState != LS_IDLE || scene != SC_NONE) return;
+  if (view != V_FACE && view != V_CLOCK) return;
+  if (c.d != lonelyDay) { lonelyDay = c.d; lonelyN = 0; }
+  if (lonelyN >= 3 || since(lastInteract) < LONELY_MS || (lonelyAt && since(lonelyAt) < LONELY_MS)) return;
+  lonelyAt = now; lonelyN++; view = V_FACE; setEmo(E_SAD, 3200); talk(SND_HELLO); say("anyone there?", 3000);
+}
+
 void runIntro(uint32_t now) {
   uint32_t t = now - introT0;
   eyeFade = min(1.0f, t / 450.0f);
@@ -2748,6 +2813,8 @@ void setup() {
   C_TONGUE = M5.Display.color565(255, 130, 150);
   C_TEAR   = M5.Display.color565(110, 190, 255);
   C_DIM    = M5.Display.color565(140, 140, 140);
+  C_SHADE  = M5.Display.color565(46, 30, 16);
+  C_SHINE  = M5.Display.color565(196, 150, 84);
   C_INK    = M5.Display.color565(235, 235, 235);
   C_PANEL  = M5.Display.color565(14, 12, 10);
   C_TRACK  = M5.Display.color565(55, 50, 44);
@@ -2889,6 +2956,7 @@ void loop() {
     shake = shake * 0.88f + fabsf(g - 1.0f);
     tiltX = tiltX * 0.9f + d.accel.x * 0.1f;
     tiltY = tiltY * 0.9f + d.accel.y * 0.1f;
+    if (introDone) flipTick(d.accel.x, d.accel.y, d.accel.z, now);
     if (introDone && shake > 2.6f) {
       shake = 0; interact();
       if (view == V_EIGHT) { eightAnswer = EIGHT[random(0, 12)]; talk(SND_WHOA); }
@@ -2909,7 +2977,11 @@ void loop() {
     if (proxBase >= 0 && introDone && view == V_FACE) {
       static uint32_t nearSince = 0;
       if (!isNear && proxNow > proxBase + 40) { isNear = true; nearSince = now; interact(); }
-      else if (isNear && proxNow < proxBase + 15) { isNear = false; lastNearEnd = now; nearSince = 0; }
+      else if (isNear && proxNow < proxBase + 15) {
+        // gone again within half a second: that was a pat, not "listen to me"
+        if (nearSince && !alarmRinging && listenState == LS_IDLE && scene == SC_NONE && !musicOn && !sleeping) onPat();
+        isNear = false; lastNearEnd = now; nearSince = 0;
+      }
       if (isNear && nearSince && since(nearSince) > 500 && !alarmRinging && listenState == LS_IDLE) { nearSince = 0; listenRequest(); }
     }
     bool dark = lightNow < max(2, lightBase / 6);
@@ -2926,8 +2998,15 @@ void loop() {
     if (!sleeping && (view == V_FACE || view == V_CLOCK) && isNight() && since(lastInteract) > 180000) goSleep(SW_NIGHT);
     if (!sleeping && view == V_FACE && energy < 8 && since(lastInteract) > 60000) goSleep(SW_NAP);
     if (sleeping && sleepWhy == SW_NAP && energy >= 98) wake();
-    if (sleeping && sleepWhy == SW_NIGHT && !isNight() && energy > 60) wake();
-    if (!sleeping && view == V_FACE && since(lastInteract) > 180000 && !mochiTimerEnd) view = V_CLOCK;
+    if (sleeping && sleepWhy == SW_NIGHT) sleptNight = true;
+    if (sleptNight && !isNight()) {                      // wait for light in the room, so a dark bedroom stays quiet
+      bool light = !ltrOk || (brightSince && since(brightSince) > 3000);
+      if (c.h >= 11) sleptNight = false;
+      else if (c.ok && light && mornDay != c.d && (view == V_FACE || view == V_CLOCK)) goodMorning(c);
+    }
+    if (sleeping && sleepWhy == SW_NIGHT && c.h >= 11 && c.h < 23) wake();
+    lonelyTick(now, c);
+    if (!sleeping && view == V_FACE && since(lastInteract) > 180000 && !mochiTimerEnd && !(lonelyAt && since(lonelyAt) < 10000)) view = V_CLOCK;
     bool settingUp = view == V_PHONE && (netState != NS_UP || changingWifi) && since(lastInteract) < 600000;   // give Wi-Fi setup time
     if (view != V_FACE && view != V_CLOCK && view != V_MSG && !settingUp && since(lastInteract) > 90000) goFace();
   }
