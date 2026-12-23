@@ -81,7 +81,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v5.2";
+const char* MOCHI_VERSION = "v5.2.1";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
@@ -3216,6 +3216,7 @@ void serialTick() {
     }
     else if (line == "unstudy") { if (nightN) nightN--; studyAsked = 0; studySave(); Serial.printf("[study] %s\n", studyJson(nowClock()).c_str()); }
     else if (line == "look news" || line == "look web") { lookWeb = line == "look web"; Serial.printf("[look] web search %s\n", lookWeb ? "first" : "off"); }
+    else if (line == "tap") { if (alarmRinging) stopAlarm(); }
     else if (line == "next") musicStep(1);
     else if (line == "stop") { resumeWhat = -1; musicStop(); }
     else if (line == "brief") Serial.println(chatSpeak(briefLine(nowClock())) ? briefLine(nowClock()).c_str() : "[chat] busy");
@@ -3225,7 +3226,7 @@ void serialTick() {
     }
     else if (line == "tls small" || line == "tls big") { if (!chatTaskRunning && !keyBusy) tlsBig = line == "tls big"; Serial.printf("[net] tls %s\n", tlsBig ? "big" : "small"); }
     else if (line.startsWith("say ")) {
-      if (!chatCan() || listenState != LS_IDLE || chatTaskRunning || !introDone) Serial.println("[chat] can't test now: busy, offline or no key");
+      if (!chatCan() || listenState != LS_IDLE || chatTaskRunning || !introDone || alarmRinging) Serial.println("[chat] can't test now: busy, offline or no key");
       else {
         if (!recBuf) recBuf = (int16_t*)ps_malloc(REC_MAX * sizeof(int16_t));
         if (recBuf) {

@@ -735,7 +735,22 @@ bool asksWorld(const String& low) {
   static const char* const OWN[] = {"remind", "my list", "to-do", "todo", "remember that", "add "};
   return hasAny(low, W, 20) && !hasAny(low, OWN, 6);
 }
+void joinTimes() {                          // "add X with an alarm at 5" can come as two things: make it one to-do with a time
+  for (int i = 0; i < chatActN; i++) {
+    if (chatActs[i].a != "todo_add" || chatActs[i].when.length()) continue;
+    for (int k = 0; k < chatActN; k++) {
+      const String& a = chatActs[k].a;
+      if ((a != "alarm" && a != "remind" && a != "todo_time") || !chatActs[k].when.length() || matchScore(chatActs[k].what, chatActs[i].what) < 0.8f) continue;
+      chatActs[i].when = (a == "alarm" && chatActs[k].when.indexOf("alarm") < 0 ? "alarm " : "") + chatActs[k].when;
+      for (int m = k; m < chatActN - 1; m++) chatActs[m] = chatActs[m + 1];
+      chatActN--;
+      if (k < i) i--;
+      break;
+    }
+  }
+}
 void checkReply(const String& heard, const String& low) {
+  joinTimes();
   bool list = false, look = false;
   for (int i = 0; i < chatActN; i++) { if (chatActs[i].a == "read_list") list = true; if (chatActs[i].a == "look_up") look = true; }
   if (list || asksList(low)) {
@@ -794,6 +809,7 @@ void chatTask(void* arg) {
         for (int i = 0; i < chatActN; i++) Serial.printf("[chat] does: %s \"%s\" %s\n", chatActs[i].a.c_str(), chatActs[i].what.c_str(), chatActs[i].when.c_str());
       }
     }
+    if (code == 200 && !chatQuick) Serial.printf("[chat] aloud: %s\n", chatSay.c_str());
     // 3. reply -> voice. Chores don't need one, and without a voice the reply is shown instead
     if (code == 200) checkReply(heard, low);
     if (code == 200) for (int i = 0; i < chatActN; i++) if (chatActs[i].a == "look_up") {
