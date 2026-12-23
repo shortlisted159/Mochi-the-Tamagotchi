@@ -16,3 +16,4 @@ __pycache__/
 simulator/mochi_face.h
 # API keys
 secrets.h
+simulator/sdcard/

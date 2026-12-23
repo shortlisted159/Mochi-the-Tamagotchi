@@ -8,7 +8,9 @@
 //       plus how Mochi's mood and needs change
 //    3. Groq's expressive voice (Orpheus) speaks it, and the cube makes the voice smaller and
 //       higher without changing its timing, so the pauses and stretches stay where they were
-//  Free Groq accounts get about 100 replies a day. Mochi says so when it runs out.
+//  Free Groq accounts get about 100 spoken replies a day. After that Mochi shows its reply in the
+//  speech bubble instead. Chores (to-dos, reminders, timers, "remember that") are answered with
+//  Mochi's own recorded voice: faster, and they don't use up a spoken reply.
 #pragma once
 
 enum ChatState { CH_IDLE, CH_WORKING, CH_READY, CH_SPEAKING, CH_FAIL };
@@ -18,16 +20,23 @@ uint32_t chatT0 = 0, chatSpeakAt = 0, chatSpeakMs = 0;
 bool chatTaskRunning = false;
 
 // what the chat task hands back to the main loop
-String chatHeard, chatSay, chatMoodName, chatAction;
+String chatHeard, chatSay, chatMoodName;
+struct Act { String a, what, when; };      // something Mochi was asked to do
+const int MAX_ACTS = 6;
+Act chatActs[MAX_ACTS];
+int chatActN = 0;
+bool chatQuick = false;                    // only chores: answer with a recorded line
+String chatLine;                           // set: just say this line (a reminder, the morning brief)
 int chatDelta[4] = {0, 0, 0, 0};           // happy, full, energy, clean
 int16_t* chatPcm = nullptr;
 size_t chatPcmLen = 0;
 uint32_t chatRate = 24000;
 String chatTyped;                          // "say ..." from the serial monitor, for testing without speaking
+int chatFallback = -1;                     // an offline command heard in the same sentence, used if the chat fails
 int chatFailCode = 0;                      // HTTP code or -1 no internet, -2 nothing heard, -3 reply unreadable, -4 no memory
 
 // the last few lines, so Mochi remembers what you were talking about
-const int CHAT_HIST = 3;
+const int CHAT_HIST = 5;
 String histUser[CHAT_HIST], histMochi[CHAT_HIST];
 int histN = 0;
 uint32_t histAt = 0;
@@ -133,17 +142,22 @@ String shapeSpeech(const String& in, const String& mood) {
 String needWord(float v, const char* hi, const char* mid, const char* lo, const char* vlo) {
   return v > 70 ? hi : v > 40 ? mid : v > 20 ? lo : vlo;
 }
+const char* weekday(const Clock& c, int plus = 0) {
+  static const char* const WD[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+  return WD[((daysFromCivil(c.y, c.mo, c.d) + plus) % 7 + 11) % 7];         // day 0 (1 January 1970) was a Thursday
+}
+String isoDay(const Clock& c, int plus) {
+  int y, m, d; civilFromDays(daysFromCivil(c.y, c.mo, c.d) + plus, y, m, d);
+  return String(y) + "-" + pad2(m) + "-" + pad2(d);
+}
 String chatContext() {
   Clock c = nowClock();
   const char* part = c.h < 5 ? "the middle of the night" : c.h < 12 ? "morning" : c.h < 17 ? "afternoon" : c.h < 21 ? "evening" : "night";
   char hm[8]; snprintf(hm, sizeof(hm), "%02d:%02d", c.h, c.mi);
   String s = "";
   if (c.ok) {                                                // the date, so Mochi can answer "what day is it?"
-    static const char* const WD[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     static const char* const MO[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
-    static const int8_t T[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    int y = c.y - (c.mo < 3 ? 1 : 0), mo = constrain(c.mo, 1, 12);
-    s += String("Today is ") + WD[(y + y / 4 - y / 100 + y / 400 + T[mo - 1] + c.d) % 7] + ", " + String(c.d) + " " + MO[mo - 1] + " " + String(c.y) + ". ";
+    s += String("Today is ") + weekday(c) + ", " + String(c.d) + " " + MO[constrain(c.mo, 1, 12) - 1] + " " + String(c.y) + ". ";
   }
   s += String("It is ") + part + ", " + hm + ". You feel " + EMO_NAMES[emo] + ". ";
   s += "Tummy: " + needWord(hunger, "full", "fine", "hungry", "starving") + ". ";
@@ -151,18 +165,44 @@ String chatContext() {
   s += "Happiness: " + needWord(happiness, "very happy", "okay", "a bit sad", "very sad") + ". ";
   s += "Cleanliness: " + needWord(cleanliness, "squeaky clean", "fine", "a bit grubby", "very dirty") + ". ";
   s += "Bond with your human: " + needWord(bond, "best friends", "close", "getting to know each other", "new friends") + ". ";
-  if (musicOn) s += "Music is playing. ";
+  if (musicOn || resumeWhat >= 0) s += "Playing now: " + musicName(musicOn ? (int)musicStation : resumeWhat) + ". ";
   if (tempC > -50) s += "Outside: " + String((int)roundf(tempC)) + " C" + (rainy() ? ", raining" : "") + ". ";
   if (isBirthdayToday(nullptr)) s += "Today is someone's birthday! ";
   return s;
 }
+// your lists, songs and what Mochi remembers about you
+String chatKnows() {
+  Clock c = nowClock();
+  String s = "\nTheir to-do list: ";
+  if (!todoN) s += "empty";
+  for (int i = 0; i < todoN; i++) s += String(i ? "; " : "") + todos[i].text + (todos[i].done ? " (done)" : "");
+  if (todoN >= MAX_TODO) s += " (the list is full)";
+  s += ".\nTheir reminders: ";
+  if (!remN) s += "none";
+  for (int i = 0; i < remN; i++) s += String(i ? "; " : "") + rems[i].text + " (" + (rems[i].day ? dayWord(rems[i].day) + " " : String("")) + pad2(rems[i].h) + ":" + pad2(rems[i].m) + ")";
+  s += ".\nWake-up alarm: " + (alarmOn ? pad2(alarmH) + ":" + pad2(alarmM) + " every day" : String("off")) + ".";
+  if (mochiTimerEnd) s += " A " + String(focusOn ? "focus " : "") + "timer has " + String((int)((mochiTimerEnd - millis()) / 60000) + 1) + " minutes left.";
+  if (bdayN) { s += "\nBirthdays: "; for (int i = 0; i < bdayN; i++) s += String(i ? "; " : "") + bdays[i].name + " " + String(bdays[i].d) + "/" + String(bdays[i].m); s += " (day/month)."; }
+  if (songN) {
+    s += "\nSongs they own (" + String(songN) + "): ";
+    for (int i = 0; i < songN && i < 40 && s.length() < 3000; i++) s += String(i ? "; " : "") + songName(i);
+    s += songN > 40 ? "; and more." : ".";
+  } else s += "\nThey have no songs of their own on your card yet, only internet radio.";
+  if (noteN) {
+    s += "\nThings you remember about them (use one only when it truly fits, never recite the list unless they ask what you remember): ";
+    for (int i = 0; i < noteN; i++) s += String(i ? "; " : "") + notes[i];
+    s += ".";
+  }
+  if (c.ok) s += "\nTomorrow is " + String(weekday(c, 1)) + ", " + isoDay(c, 1) + ".";
+  return s;
+}
 String chatSystemPrompt() {
-  String who = strlen(OWNER_NAME) ? String(OWNER_NAME) : String("your human");
+  String who = ownerName.length() ? ownerName : String("your human");
   String p =
     "You are Mochi, a tiny, sweet desk pet who lives in a little cube on " + who + "'s desk. "
     "You are curious, a bit dramatic, loyal and playful. You sulk when ignored but always forgive. "
     "You love snacks, baths, music and being patted. You never say you are an AI or a robot assistant. "
-    "Right now: " + chatContext() +
+    "Right now: " + chatContext() + chatKnows() +
     "\nReply to what you hear with ONE short spoken line, like a small, cute creature talking: simple words, "
     "warm and playful, at most two short sentences, under 150 characters. Ask a little question back sometimes.\n"
     "Make it sound alive when spoken aloud:\n"
@@ -172,16 +212,26 @@ String chatSystemPrompt() {
     "- No emojis, no lists, nothing in asterisks.\n"
     "- Let your needs show: hungry, sleepy or grubby Mochi says so.\n"
     "- If they ask the day, date, time or weather, say the real answer from above, clearly and first. If you don't know something, say so.\n"
+    "- Their list, reminders, songs and what you remember are above: answer questions about them from there. Never invent any.\n"
+    "You can do things. Put each one in \"do\", only when they clearly ask for it. One object per thing (three groceries = three todo_add):\n"
+    "todo_add (what: the task in a few words, without 'to-do'), todo_done (what), todo_remove (what), todo_clear_done, show_todo; "
+    "remind (what, when), remind_remove (what); alarm (when: HH:MM, the daily wake-up alarm), alarm_off; timer (when: +minutes), timer_stop, focus (25 minutes of focus); "
+    "remember (what: one short fact about them, like 'her sister is called Mia'), forget (what); "
+    "songs (what: the exact name from their songs, or empty for any), radio, next, stop_music, louder, softer; "
+    "feed, bath, sleep, dance, clock; end (they say bye, or that's all).\n"
+    "\"when\" is '" + isoDay(nowClock(), 0) + " HH:MM' with the right date and a 24-hour time, 'daily HH:MM', or '+N' for N minutes from now. "
+    "A bare hour means the next one that makes sense: '5' in the afternoon is 17:00. If they want a reminder but give no time, ask when, and do nothing yet. "
+    "Never say you did something unless it is in \"do\".\n"
     "Answer only with JSON: {\"say\": the line, \"mood\": one of happy, excited, love, laugh, curious, surprised, shy, smug, sad, crying, angry, scared, sleepy, confused, bored, idle, "
     "\"happy\": -10 to 10, \"full\": -10 to 10, \"energy\": -10 to 10, \"clean\": -10 to 10, "
-    "\"action\": one of none, feed, bath, sleep, dance, music, stop_music, clock, timer_N where N is minutes}.\n"
-    "happy goes up when they are kind, play or praise you, and down when they are mean. Use an action only when they clearly ask for it; "
-    "feed and bath also make you happy, so give them a happy reply.\n"
-    "Example: {\"say\":\"[curious] Hmmmm... how was your day??\",\"mood\":\"curious\",\"happy\":2,\"full\":0,\"energy\":0,\"clean\":0,\"action\":\"none\"}";
+    "\"do\": a list, usually empty, of {\"a\": action, \"what\": text, \"when\": time}}.\n"
+    "happy goes up when they are kind, play or praise you, and down when they are mean. feed and bath also make you happy, so give them a happy reply.\n"
+    "Example: {\"say\":\"[curious] Hmmmm... how was your day??\",\"mood\":\"curious\",\"happy\":2,\"full\":0,\"energy\":0,\"clean\":0,\"do\":[]}\n"
+    "Example: {\"say\":\"[cheerful] Okaaay, milk is on your list!\",\"mood\":\"happy\",\"happy\":1,\"full\":0,\"energy\":0,\"clean\":0,\"do\":[{\"a\":\"todo_add\",\"what\":\"buy milk\",\"when\":\"\"}]}";
   return p;
 }
 String chatRequestJson(const String& heard, const char* model) {
-  String j = String("{\"model\":\"") + model + "\",\"temperature\":0.9,\"max_completion_tokens\":700,"
+  String j = String("{\"model\":\"") + model + "\",\"temperature\":0.9,\"max_completion_tokens\":900,"
              "\"reasoning_effort\":\"low\",\"include_reasoning\":false,\"response_format\":{\"type\":\"json_object\"},\"messages\":[";
   j += "{\"role\":\"system\",\"content\":\"" + jsonEsc(chatSystemPrompt()) + "\"}";
   bool fresh = since(histAt) < 600000;                       // forget the conversation after 10 quiet minutes
@@ -198,17 +248,49 @@ void remember(const String& heard, const String& reply) {
   histUser[histN] = heard; histMochi[histN] = reply; histN++;
   histAt = millis();
 }
-// read the AI's JSON reply into chatSay / chatMoodName / chatDelta / chatAction
+// Chores get a quick recorded answer; anything else gets a spoken one.
+bool isChore(const String& a) {
+  static const char* const C[] = {"todo_add", "todo_done", "todo_remove", "todo_clear_done", "remind", "remind_remove", "alarm", "alarm_off", "timer", "timer_stop",
+                                  "focus", "remember", "forget", "songs", "radio", "music", "next", "stop_music", "louder", "softer"};
+  for (auto x : C) if (a == x) return true;
+  return false;
+}
+void addAct(const String& a, const String& what, const String& when) {
+  if (!a.length() || a == "none" || chatActN >= MAX_ACTS) return;
+  chatActs[chatActN].a = a; chatActs[chatActN].what = what; chatActs[chatActN].when = when;
+  chatActN++;
+}
+// read the AI's JSON reply into chatSay / chatMoodName / chatDelta / chatActs
 bool parseReply(const String& content) {
   String say;
   if (!jsonString(content, "say", say) || !say.length()) return false;
-  String mood = "happy", action = "none";
+  String mood = "happy", one;
   jsonString(content, "mood", mood);
-  jsonString(content, "action", action);
   const char* keys[4] = {"happy", "full", "energy", "clean"};
   for (int i = 0; i < 4; i++) { int v = 0; if (jsonNumber(content, keys[i], v)) chatDelta[i] = constrain(v, -10, 10); else chatDelta[i] = 0; }
-  mood.toLowerCase(); action.toLowerCase();
-  chatMoodName = mood; chatAction = action;
+  chatActN = 0;
+  int d = content.indexOf("\"do\"");
+  int i = d < 0 ? -1 : content.indexOf('[', d);
+  if (i >= 0) {                                                  // each { ... } in the list
+    int from = -1; bool q = false;
+    for (i++; i < (int)content.length(); i++) {
+      char c = content[i];
+      if (q) { if (c == '\\') i++; else if (c == '"') q = false; continue; }
+      if (c == '"') q = true;
+      else if (c == '{') from = i;
+      else if (c == '}' && from >= 0) {
+        String o = content.substring(from, i + 1), a, what, when;
+        jsonString(o, "a", a); jsonString(o, "what", what); jsonString(o, "when", when);
+        a.toLowerCase(); addAct(a, what, when);
+        from = -1;
+      } else if (c == ']') break;
+    }
+  }
+  if (jsonString(content, "action", one)) { one.toLowerCase(); addAct(one, "", ""); }
+  chatQuick = chatActN > 0;
+  for (int k = 0; k < chatActN; k++) if (!isChore(chatActs[k].a)) chatQuick = false;
+  mood.toLowerCase();
+  chatMoodName = mood;
   chatSay = shapeSpeech(say, mood);
   return true;
 }
@@ -285,6 +367,7 @@ bool readWav(const uint8_t* b, size_t n, const int16_t** pcm, size_t* count, uin
 }
 
 // ---------------------------------------------------------------- talking to Groq
+const int CHAT_NEEDS_TERMS = -20;             // the voice's terms aren't accepted yet
 #ifndef MOCHI_SIM
 struct PsramSink : public Stream {                           // collects a download into the big memory
   uint8_t* b = nullptr; size_t n = 0, cap = 0;
@@ -317,21 +400,58 @@ void netReport(const char* what) {
                 (unsigned)(ESP.getFreePsram() / 1024));
 }
 // POST to Groq. Text answers go to *text, audio answers to *bin (big memory, caller frees)
-const int CHAT_NEEDS_TERMS = -20;
+// One connection is kept open and used for all three steps, and called ahead while you are still
+// talking: starting a secure connection takes most of a second each time.
+NetworkClientSecure* groqNet = nullptr;
+HTTPClient* groqHttp = nullptr;
+volatile bool warmBusy = false;
+uint32_t groqUsed = 0;
+bool groqOpen() {
+  if (!groqNet) { groqNet = new NetworkClientSecure(); groqNet->useBuiltinCACertBundle(); groqNet->setHandshakeTimeout(10); }
+  if (!groqHttp) { groqHttp = new HTTPClient(); groqHttp->setReuse(true); groqHttp->setTimeout(25000); groqHttp->setConnectTimeout(8000); }
+  groqUsed = millis();
+  if (groqNet->connected()) return true;
+  groqNet->stop();
+  return groqNet->connect("api.groq.com", 443, 8000) == 1;
+}
+void groqWarmTask(void* arg) {
+  (void)arg;
+  uint32_t t0 = millis();
+  bool ok = groqOpen();
+  Serial.printf("[chat] called ahead: %s in %u ms\n", ok ? "ready" : "no answer", (unsigned)(millis() - t0));
+  warmBusy = false;
+  vTaskDelete(NULL);
+}
+void groqWarm() {
+  if (!chatCan() || warmBusy || chatTaskRunning) return;
+  warmBusy = true;
+  if (xTaskCreatePinnedToCore(groqWarmTask, "warm", 10240, nullptr, 1, nullptr, 0) != pdPASS) warmBusy = false;
+}
+void groqTick(uint32_t now) {                                // hang up after a quiet minute
+  if (!groqNet || warmBusy || chatTaskRunning || listenState != LS_IDLE || since(groqUsed) < 60000) return;
+  delete groqHttp; groqHttp = nullptr;
+  delete groqNet; groqNet = nullptr;
+}
 int groqPostOnce(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen, bool& again) {
-  NetworkClientSecure c;
-  c.useBuiltinCACertBundle();
-  HTTPClient h;
-  h.setTimeout(25000);
-  h.setConnectTimeout(8000);
-  if (!h.begin(c, String("https://api.groq.com/openai/v1/") + path)) return -1;
+  bool kept = groqNet && groqNet->connected();
+  if (!groqOpen()) {
+    char why[100] = "";
+    int e = groqNet->lastError(why, sizeof(why));
+    Serial.printf("[chat] %s: no connection: %d %s\n", path, e, why);
+    netReport("at that moment");
+    again = true;
+    return -1;
+  }
+  HTTPClient& h = *groqHttp;
+  if (!h.begin(*groqNet, String("https://api.groq.com/openai/v1/") + path)) return -1;
   h.addHeader("Authorization", "Bearer " + groqKey());
   h.addHeader("Content-Type", ctype);
   int code = h.POST((uint8_t*)body, len);
   if (code == 200 && bin) {
     PsramSink sink;
-    h.writeToStream(&sink);
-    *bin = sink.b; *binLen = sink.n;
+    int got = h.writeToStream(&sink);
+    if (got < 0 || !sink.n) { if (sink.b) free(sink.b); code = got < 0 ? got : -11; }
+    else { *bin = sink.b; *binLen = sink.n; }
   } else if (code > 0) {
     String s = h.getString();
     if (code == 200 && text) *text = s;
@@ -342,23 +462,29 @@ int groqPostOnce(const char* path, const char* ctype, const uint8_t* body, size_
   }
   if (code < 0 && code != CHAT_NEEDS_TERMS) {
     char why[100] = "";
-    int e = c.lastError(why, sizeof(why));
+    int e = groqNet->lastError(why, sizeof(why));
     Serial.printf("[chat] %s: %s (%d), secure connection: %d %s\n", path, HTTPClient::errorToString(code).c_str(), code, e, why);
     netReport("at that moment");
-    again = code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_SEND_HEADER_FAILED || code == HTTPC_ERROR_SEND_PAYLOAD_FAILED;
+    again = code != HTTPC_ERROR_READ_TIMEOUT && (kept || code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_SEND_HEADER_FAILED || code == HTTPC_ERROR_SEND_PAYLOAD_FAILED);
+    h.end();
+    groqNet->stop();                                         // start fresh next time
+    return -1;
   }
   h.end();
-  return code < 0 && code != CHAT_NEEDS_TERMS ? -1 : code;
+  groqUsed = millis();
+  return code;
 }
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
   uint32_t t0 = millis();
   bool again = false;
   int code = groqPostOnce(path, ctype, body, len, text, bin, binLen, again);
-  if (again) { vTaskDelay(pdMS_TO_TICKS(400)); code = groqPostOnce(path, ctype, body, len, text, bin, binLen, again); }   // one more try
+  if (again) { vTaskDelay(pdMS_TO_TICKS(300)); code = groqPostOnce(path, ctype, body, len, text, bin, binLen, again); }   // one more try
   Serial.printf("[chat] %s took %u ms\n", path, (unsigned)(millis() - t0));
   return code;
 }
 #else
+void groqWarm() {}
+void groqTick(uint32_t) {}
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen);   // the simulator answers
 #endif
 
@@ -388,34 +514,11 @@ int transcribe(const int16_t* pcm, size_t n, String& out) {
   return code;
 }
 
-void chatTask(void* arg) {
-  uint32_t gen = (uint32_t)(uintptr_t)arg;
-  int code = 0;
-  String heard, content;
+// a line -> sound in Mochi's voice, smaller and higher with the timing kept
+int makeVoice(const String& line, int16_t** outPcm, size_t* outN, uint32_t* outRate) {
   uint8_t* wav = nullptr; size_t wavLen = 0;
-  // 1. your words -> text
-  code = transcribe(recBuf, recLen, heard);
-  Serial.printf("[chat] heard (%d): %s\n", code, heard.c_str());
-  if (chatTyped.length()) { heard = chatTyped; chatTyped = ""; if (code == -3) code = 200; }   // a line typed in the serial monitor
-  String low = heard; low.toLowerCase();
-  if (code == 200 && (heard.length() < 2 || low == "you" || low == "thank you." || low.startsWith("thanks for watching"))) code = -2;   // Whisper's guesses for silence
-  // 2. text -> Mochi's reply (a second free model if the first is out for today)
-  if (code == 200) {
-    String req = chatRequestJson(heard, "openai/gpt-oss-20b");
-    code = groqPost("chat/completions", "application/json", (const uint8_t*)req.c_str(), req.length(), &content, nullptr, nullptr);
-    if (code == 429) {
-      req = chatRequestJson(heard, "openai/gpt-oss-120b");
-      code = groqPost("chat/completions", "application/json", (const uint8_t*)req.c_str(), req.length(), &content, nullptr, nullptr);
-    }
-    String msg;
-    if (code == 200) { if (!jsonString(content, "content", msg) || !parseReply(msg)) code = -3; }
-    if (code == 200) Serial.printf("[chat] says: %s  (mood %s, action %s)\n", chatSay.c_str(), chatMoodName.c_str(), chatAction.c_str());
-  }
-  // 3. reply -> voice, then smaller and higher with the timing kept
-  if (code == 200) {
-    String req = String("{\"model\":\"canopylabs/orpheus-v1-english\",\"voice\":\"") + CHAT_VOICE + "\",\"input\":\"" + jsonEsc(chatSay) + "\",\"response_format\":\"wav\"}";
-    code = groqPost("audio/speech", "application/json", (const uint8_t*)req.c_str(), req.length(), nullptr, &wav, &wavLen);
-  }
+  String req = String("{\"model\":\"canopylabs/orpheus-v1-english\",\"voice\":\"") + CHAT_VOICE + "\",\"input\":\"" + jsonEsc(line) + "\",\"response_format\":\"wav\"}";
+  int code = groqPost("audio/speech", "application/json", (const uint8_t*)req.c_str(), req.length(), nullptr, &wav, &wavLen);
   if (code == 200) {
     const int16_t* pcm = nullptr; size_t cnt = 0; uint32_t rate = 24000;
     if (!wav || !readWav(wav, wavLen, &pcm, &cnt, &rate)) code = -3;
@@ -431,47 +534,181 @@ void chatTask(void* arg) {
         for (size_t i = 0; i < m; i++) pk = max(pk, abs((int)out[i]));
         float g = min(3.0f, 26000.0f / pk);                  // even loudness, like Mochi's own lines
         for (size_t i = 0; i < m; i++) out[i] = (int16_t)(out[i] * g);
-        if (gen == chatGen.load()) { chatPcm = out; chatPcmLen = m; chatRate = rate; }
-        else free(out);
+        *outPcm = out; *outN = m; *outRate = rate;
       }
     }
   }
   if (wav) free(wav);
-  if (gen == chatGen.load()) {
-    if (code == 200) { remember(heard, chatSay); chatHeard = heard; chatState = CH_READY; }
-    else { chatFailCode = code; chatState = CH_FAIL; }
+  return code;
+}
+void chatTask(void* arg) {
+  uint32_t gen = (uint32_t)(uintptr_t)arg;
+#ifndef MOCHI_SIM
+  for (int i = 0; warmBusy && i < 1000; i++) vTaskDelay(pdMS_TO_TICKS(10));   // the call ahead is about to be answered
+#endif
+  uint32_t t0 = millis();
+  int code = 0;
+  String heard, content;
+  int16_t* pcm = nullptr; size_t pcmN = 0; uint32_t rate = 24000;
+  if (chatLine.length()) {                                       // just say this line, from the card if Mochi has said it before
+    if (!lineLoad(chatLine, &pcm, &pcmN, &rate)) {
+      code = makeVoice(chatLine, &pcm, &pcmN, &rate);
+      if (code == 200 && chatLine.length() < 110) lineSave(chatLine, pcm, pcmN, rate);
+    } else { code = 200; Serial.println("[chat] said from the card"); }
+  } else {
+    // 1. your words -> text
+    if (chatTyped.length()) { heard = chatTyped; chatTyped = ""; code = 200; }   // a line typed in the serial monitor
+    else code = transcribe(recBuf, recLen, heard);
+    Serial.printf("[chat] heard (%d): %s\n", code, heard.c_str());
+    String low = heard; low.toLowerCase();
+    if (code == 200 && (heard.length() < 2 || low == "you" || low == "you." || low == "thank you." || low.startsWith("thanks for watching") || low.startsWith("mochi, the little desk pet"))) code = -2;   // Whisper's guesses for silence
+    // 2. text -> Mochi's reply (a second free model if the first is out for today)
+    if (code == 200) {
+      String req = chatRequestJson(heard, "openai/gpt-oss-20b"), msg;
+      code = groqPost("chat/completions", "application/json", (const uint8_t*)req.c_str(), req.length(), &content, nullptr, nullptr);
+      bool ok = code == 200 && jsonString(content, "content", msg) && gen == chatGen.load() && parseReply(msg);
+      if (!ok && gen == chatGen.load() && (code == 200 || code == 400 || code == 429)) {
+        req = chatRequestJson(heard, "openai/gpt-oss-120b"); msg = "";
+        code = groqPost("chat/completions", "application/json", (const uint8_t*)req.c_str(), req.length(), &content, nullptr, nullptr);
+        ok = code == 200 && jsonString(content, "content", msg) && gen == chatGen.load() && parseReply(msg);
+      }
+      if (code == 200 && !ok) code = -3;
+      if (code == 200) {
+        Serial.printf("[chat] says: %s  (mood %s)\n", chatSay.c_str(), chatMoodName.c_str());
+        for (int i = 0; i < chatActN; i++) Serial.printf("[chat] does: %s \"%s\" %s\n", chatActs[i].a.c_str(), chatActs[i].what.c_str(), chatActs[i].when.c_str());
+      }
+    }
+    // 3. reply -> voice. Chores don't need one, and without a voice the reply is shown instead
+    if (code == 200 && !chatQuick) {
+      int v = makeVoice(chatSay, &pcm, &pcmN, &rate);
+      if (v == CHAT_NEEDS_TERMS) code = v;
+      else if (v != 200) Serial.printf("[chat] no voice this time (%d), showing the words\n", v);
+    }
   }
+  Serial.printf("[chat] ready after %u ms\n", (unsigned)(millis() - t0));
+  if (gen == chatGen.load()) {
+    if (code == 200) {
+      chatPcm = pcm; chatPcmLen = pcmN; chatRate = rate;
+      if (!chatLine.length()) { remember(heard, chatSay); chatHeard = heard; }
+      chatState = CH_READY;
+    } else { if (pcm) free(pcm); chatFailCode = code; chatState = CH_FAIL; }
+  } else if (pcm) free(pcm);
   chatTaskRunning = false;
   vTaskDelete(NULL);
 }
 
 // ---------------------------------------------------------------- on the cube: thinking, talking, acting
+void chatStart() {
+  chatTaskRunning = true;
+  if (xTaskCreatePinnedToCore(chatTask, "chat", 16384, (void*)(uintptr_t)chatGen.load(), 1, nullptr, 0) != pdPASS) {
+    chatTaskRunning = false; chatFailCode = -4; chatState = CH_FAIL;
+  }
+}
 void chatBegin() {
   if (chatTaskRunning) { setEmo(E_CONFUSED, 1200); talk(SND_HMM); listenState = LS_IDLE; return; }
   chatGen++;
   chatState = CH_WORKING; chatT0 = millis();
   chatPcm = nullptr; chatPcmLen = 0;
+  chatActN = 0; chatQuick = false; chatLine = "";
   setEmo(E_THINK, 0);
   talk(random(0, 3) ? SND_HMM : SND_THINK);                 // fills the wait
-  chatTaskRunning = true;
-  if (xTaskCreatePinnedToCore(chatTask, "chat", 16384, (void*)(uintptr_t)chatGen.load(), 1, nullptr, 0) != pdPASS) {
-    chatTaskRunning = false; chatFailCode = -4; chatState = CH_FAIL;
-  }
+  chatStart();
+}
+// say one ready-made line (a reminder, the morning brief). If there is no voice right now, nothing happens.
+bool chatSpeak(const String& line) {
+  if (!chatCan() || chatTaskRunning || listenState != LS_IDLE || musicOn || alarmRinging) return false;
+  chatGen++;
+  chatState = CH_WORKING; chatT0 = millis();
+  chatPcm = nullptr; chatPcmLen = 0;
+  chatActN = 0; chatQuick = false; chatMoodName = "happy";
+  chatLine = shapeSpeech(line, "happy");
+  listenState = LS_CHAT;
+  chatStart();
+  return true;
 }
 Emo emoByName(const String& n) {
   for (int i = 0; i < E_COUNT; i++) if (n == EMO_NAMES[i]) return (Emo)i;
   if (n == "crying") return E_CRYING;
   return E_HAPPY;
 }
-void chatAct(const String& a) {
+// Do one thing you asked for. Lists and memory change at once; the rest waits until Mochi has finished its sentence.
+// `show` collects what goes in the speech bubble, `bad` is set when it couldn't be done.
+bool actWaits(const String& a) {
+  return a == "feed" || a == "bath" || a == "sleep" || a == "dance" || a == "clock" || a == "show_todo" || a == "songs" || a == "radio" || a == "music" || a == "next" || a == "focus";
+}
+bool chatEnds = false;                                       // you said bye: don't listen again
+void addLine(String& show, const String& t) { show += (show.length() ? ", " : "") + t; }
+int chatAct(const Act& x, String& show, bool& bad) {         // returns the recorded line that fits, -1 for none
+  const String& a = x.a;
+  if (a == "todo_add") {
+    if (todoAdd(x.what)) { saveLists(); addLine(show, "+ " + cleanText(x.what, TODO_LEN)); return SND_ADDED; }
+    bad = true; addLine(show, "my list is full"); return SND_DUNNO;
+  }
+  if (a == "todo_done" || a == "todo_remove") {
+    int i = todoFind(x.what, true);
+    if (i < 0) { bad = true; addLine(show, "that's not on the list"); return SND_DUNNO; }
+    String t = todos[i].text;
+    if (a == "todo_done") { todos[i].done = true; saveLists(); happiness = clamp100(happiness + 3); addLine(show, "done: " + t); return SND_DONE; }
+    todoDel(i); saveLists(); addLine(show, "gone: " + t); return SND_OKAY;
+  }
+  if (a == "todo_clear_done") { int n = 0; for (int i = todoN - 1; i >= 0; i--) if (todos[i].done) { todoDel(i); n++; } saveLists(); addLine(show, "cleared " + String(n)); return SND_OKAY; }
+  if (a == "remind") {
+    uint8_t h, m; uint32_t day;
+    if (!parseWhen(x.when, h, m, day)) { bad = true; addLine(show, "when? tell me a time"); return SND_HUH; }
+    if (!remAdd(x.what, h, m, day)) { bad = true; addLine(show, "too many reminders"); return SND_DUNNO; }
+    saveLists();
+    String w = dayWord(day);
+    addLine(show, clock12(h, m) + (w == "today" ? String("") : " " + w) + ": " + cleanText(x.what, 60));
+    return SND_OKAY;
+  }
+  if (a == "remind_remove") {
+    int i = findByName(x.what, remN, [](int k) { return rems[k].text; });
+    if (i < 0) { bad = true; addLine(show, "I don't have that one"); return SND_DUNNO; }
+    addLine(show, "gone: " + rems[i].text); remDel(i); saveLists(); return SND_OKAY;
+  }
+  if (a == "alarm") {
+    uint8_t h, m; uint32_t day;
+    if (!parseWhen(x.when, h, m, day)) { bad = true; addLine(show, "what time?"); return SND_HUH; }
+    alarmOn = true; alarmH = h; alarmM = m; saveState(); addLine(show, "alarm: " + clock12(h, m) + " every day"); return SND_OKAY;
+  }
+  if (a == "alarm_off") { alarmOn = false; saveState(); addLine(show, "alarm off"); return SND_OKAY; }
+  if (a == "timer") {
+    int p = x.when.indexOf('+'), m = (p >= 0 ? x.when.substring(p + 1) : x.when).toInt();
+    if (m < 1 || m > 180) { bad = true; addLine(show, "1 to 180 minutes, please"); return SND_HUH; }
+    startTimer(m, false); addLine(show, String(m) + " min timer"); return SND_TIMERSET;
+  }
+  if (a == "timer_stop") { mochiTimerEnd = 0; focusOn = false; focusBreak = false; addLine(show, "timer off"); return SND_OKAY; }
+  if (a == "remember") {
+    if (!noteAdd(x.what)) { bad = true; addLine(show, "my memory is full"); return SND_DUNNO; }
+    notesSave(); addLine(show, "noted: " + cleanText(x.what, NOTE_LEN)); return SND_OKAY;
+  }
+  if (a == "forget") {
+    int i = noteFind(x.what);
+    if (i < 0) { bad = true; addLine(show, "I don't remember that"); return SND_DUNNO; }
+    addLine(show, "forgot: " + notes[i]); noteDel(i); return SND_OKAY;
+  }
+  if (a == "stop_music") { resumeWhat = -1; musicStop(); addLine(show, "music off"); return SND_OKAY; }
+  if (a == "louder") { volume = min(255, volume + 40); M5.Speaker.setVolume(volume); saveState(); addLine(show, "louder!"); return SND_OKAY; }
+  if (a == "softer") { volume = max(20, volume - 40); M5.Speaker.setVolume(volume); saveState(); addLine(show, "softer"); return SND_OKAY; }
+  if (a == "end") { chatEnds = true; return -1; }
+  // ---- these take over Mochi's face or the speaker
   if (a == "feed") feed();
   else if (a == "bath") wash();
   else if (a == "sleep") goSleep(SW_NAP);
   else if (a == "dance") startScene(SC_DANCE);
-  else if (a == "music") musicPlay(musicStation, false);
-  else if (a == "stop_music") musicStop();
+  else if (a == "focus") { startTimer(25, true); return SND_OKAY; }
   else if (a == "clock") view = V_CLOCK;
-  else if (a.startsWith("timer_")) { int m = a.substring(6).toInt(); if (m > 0 && m <= 180) startTimer(m, false); }
+  else if (a == "show_todo") view = V_TODO;
+  else if (a == "radio") radioPlay(true);
+  else if (a == "music") musicDefault(true);
+  else if (a == "next") { int w = resumeWhat >= 0 ? resumeWhat : (int)musicStation; songSeek = 0; musicPlay(musicAfter(w, 1), true); }
+  else if (a == "songs") {
+    if (songsPlay(x.what, true)) { addLine(show, musicName(musicStation)); return -1; }
+    bad = true;
+    addLine(show, !cardOk ? "I can't find an SD card" : songN ? "I don't have that song" : "no songs on my card yet");
+    return SND_DUNNO;
+  }
+  return -1;
 }
 void chatFinish() {
   chatMouth = -1;
@@ -479,9 +716,20 @@ void chatFinish() {
   chatState = CH_IDLE;
   listenState = LS_IDLE;
 }
+// after a reply it's your turn again, without a new hover (off in the phone app, or after 8 turns in case it's the TV talking)
+void chatTurn() {
+  if (keepListening && !chatEnds && !chatLine.length() && followN < 8 && view == V_FACE && scene == SC_NONE && !musicOn && !sleeping && !alarmRinging && !focusOn && chatCan()) {
+    groqWarm();
+    listenFollow();
+  }
+}
 void chatFailSay() {
   int c = chatFailCode;
+  Serial.printf("[chat] didn't work (%d)\n", c);
+  if (chatLine.length()) return;                             // a reminder is already on the screen
   emoUntil = 0;
+  if (chatFallback >= 0 && c != -2) { int f = chatFallback; chatFallback = -1; listenState = LS_IDLE; doVoiceCommand(f); return; }   // at least do the command
+  if (c == -2 && followUp) { setEmo(E_IDLE, 300); return; }  // that was just noise
   if (c == -2) { setEmo(E_CONFUSED, 1800); talk(SND_DIDNTGET); }
   else if (c == 429) { setEmo(E_SLEEPY, 2500); talk(SND_YAWN); say("all talked out for now", 2500); }
   else if (c == -20) { setEmo(E_SHY, 4000); talk(SND_DUNNO); say("accept Groq voice terms", 4000); }
@@ -492,29 +740,48 @@ void chatFailSay() {
     else { talk(SND_NOWIFI); say("can't reach the internet", 2500); }
   }
   else { setEmo(E_CONFUSED, 2000); talk(SND_DUNNO); }
-  Serial.printf("[chat] didn't work (%d)\n", c);
 }
 void chatTick(uint32_t now) {
   int st = chatState.load();
   if (st == CH_WORKING) {
-    if (since(chatT0) > 30000) { chatGen++; chatFailCode = -1; chatFailSay(); chatFinish(); }   // took too long
+    if (since(chatT0) > 30000) { chatGen++; chatFailCode = -1; chatFinish(); chatFailSay(); }   // took too long
     return;
   }
   if (st == CH_FAIL) {
     if (M5.Speaker.isPlaying()) return;                     // let "hmm" finish first
-    chatFailSay(); chatFinish(); return;
+    chatFinish(); chatFailSay(); return;
   }
   if (st == CH_READY) {
     if (M5.Speaker.isPlaying()) return;
-    happiness = clamp100(happiness + chatDelta[0] + 1);     // talking to Mochi always helps a little
-    hunger = clamp100(hunger + chatDelta[1]);
-    energy = clamp100(energy + chatDelta[2]);
-    cleanliness = clamp100(cleanliness + chatDelta[3]);
-    bond = clamp100(bond + 0.5f);
-    if (volume) M5.Speaker.playRaw(chatPcm, chatPcmLen, (uint32_t)(chatRate * CHAT_PITCH), false, 1, 0, true);
-    chatSpeakAt = now; chatSpeakMs = (uint32_t)((uint64_t)chatPcmLen * 1000 / (chatRate * CHAT_PITCH));
-    setEmo(E_TALK, 0);
-    chatState = CH_SPEAKING;
+    if (!chatLine.length()) {
+      happiness = clamp100(happiness + chatDelta[0] + 1);   // talking to Mochi always helps a little
+      hunger = clamp100(hunger + chatDelta[1]);
+      energy = clamp100(energy + chatDelta[2]);
+      cleanliness = clamp100(cleanliness + chatDelta[3]);
+      bond = clamp100(bond + 0.5f);
+    }
+    chatEnds = false;
+    String show = ""; bool bad = false; int snd = -1;        // lists and memory first, so a tap can't lose them
+    for (int i = 0; i < chatActN; i++) if (!actWaits(chatActs[i].a)) { int k = chatAct(chatActs[i], show, bad); if (k >= 0) snd = k; }
+    if (chatPcm) {
+      if (show.length()) say(show, 5000);
+      if (volume) M5.Speaker.playRaw(chatPcm, chatPcmLen, (uint32_t)(chatRate * CHAT_PITCH), false, 1, 0, true);
+      chatSpeakAt = now; chatSpeakMs = (uint32_t)((uint64_t)chatPcmLen * 1000 / (chatRate * CHAT_PITCH));
+      setEmo(E_TALK, 0);
+      chatState = CH_SPEAKING;
+      return;
+    }
+    // no voice for this one: a recorded line for chores, or the words in the bubble
+    bool quick = chatQuick;
+    Emo mood = bad ? E_CONFUSED : quick ? E_HAPPY : emoByName(chatMoodName);
+    chatFinish();
+    for (int i = 0; i < chatActN; i++) if (actWaits(chatActs[i].a)) { int k = chatAct(chatActs[i], show, bad); if (k >= 0) snd = k; }
+    if (bad) mood = E_CONFUSED;
+    if (!quick) { int b = chatSay.indexOf(']'); show = b > 0 && b < 30 ? chatSay.substring(b + 1) : chatSay; show.trim(); snd = snd >= 0 ? snd : (int)SND_HAPPY; }
+    if (!musicOn && scene == SC_NONE && !sleeping) setEmo(mood, 2600);
+    if (snd == SND_DONE) CHIME_THEN(S_DONE, SND_DONE); else if (snd >= 0) talk(snd);
+    if (show.length()) say(show, 2500 + show.length() * 55);
+    chatTurn();
     return;
   }
   if (st == CH_SPEAKING) {
@@ -526,11 +793,13 @@ void chatTick(uint32_t now) {
       return;
     }
     if (M5.Speaker.isPlaying()) return;
-    String act = chatAction;
     Emo mood = emoByName(chatMoodName);
     chatFinish();
     setEmo(mood, 2600);
-    if (act.length() && act != "none") chatAct(act);
+    String show = ""; bool bad = false;
+    for (int i = 0; i < chatActN; i++) if (actWaits(chatActs[i].a)) { int k = chatAct(chatActs[i], show, bad); if (k >= 0) talk(k); }
+    if (show.length()) say(show, 4000);
+    chatTurn();
   }
 }
 void chatCancel() {                                          // a tap stops Mochi mid-thought or mid-sentence

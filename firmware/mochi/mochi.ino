@@ -37,6 +37,8 @@
 #include <AudioFileSourceICYStream.h>   // music: install "ESP8266Audio" by Earle F. Philhower in the Library Manager
 #include <AudioFileSourceBuffer.h>
 #include <AudioGeneratorMP3.h>
+#include <SPI.h>
+#include <SD.h>                        // songs and memory on the SD card
 #include "AudioOutputM5Speaker.h"       // from M5Unified's web radio example (keep this file next to mochi.ino)
 #include <esp32-hal-sr.h>              // voice commands: Espressif's offline speech recognizer, built into the ESP32 core
                                        // (upload with Tools > Partition Scheme > "Custom": it uses partitions.csv next to this file)
@@ -78,7 +80,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.4.3";
+const char* MOCHI_VERSION = "v5.0";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
@@ -100,7 +102,7 @@ enum View { V_FACE, V_MENU, V_CLOCK, V_TODO, V_PLAY, V_RPS, V_REFLEX, V_EIGHT, V
 struct Shape { float wm, hm, rm; };
 struct Todo { String text; bool done; };
 struct Bday { String name; uint8_t m, d; };
-struct Reminder { uint8_t h, m; String text; };
+struct Reminder { uint8_t h, m; String text; uint32_t day; };   // day: 0 the next time that hour comes, 1 every day, or a date like 20261224
 struct Clock { int y, mo, d, h, mi, s; bool ok; };
 
 // functions with default values are declared here once
@@ -199,7 +201,7 @@ void* musBufMem = nullptr;
 void* musCodecMem = nullptr;
 AudioOutputM5Speaker musOut(&M5.Speaker, 1);
 AudioGenerator* musDec = nullptr;
-AudioFileSourceICYStream* musFile = nullptr;
+AudioFileSource* musFile = nullptr;
 AudioFileSourceBuffer* musBuff = nullptr;
 std::atomic<int> musReq{-2};            // -2 nothing new, -1 stop, 0.. play that station
 std::atomic<bool> musicOn{false};
@@ -240,6 +242,7 @@ uint32_t lastNearEnd = 0, darkSince = 0, brightSince = 0, lastSensor = 0;
 // intro, bubble, message
 uint32_t introT0 = 0;
 bool introDone = false;
+uint32_t briefAt = 0;        // when to say the morning brief
 int mornDay = -1;            // the last day Mochi said good morning
 float eyeFade = 0;
 String bubbleText = "";
@@ -256,7 +259,7 @@ uint32_t alarmStart = 0, alarmNextRing = 0;
 bool waterOn = false, stretchOn = false;
 uint32_t lastWater = 0, lastStretch = 0;
 
-const int MAX_TODO = 12, MAX_BDAY = 12, MAX_REM = 8;
+const int MAX_TODO = 20, TODO_LEN = 60, MAX_BDAY = 12, MAX_REM = 12;
 Todo todos[MAX_TODO];  int todoN = 0;
 Bday bdays[MAX_BDAY];  int bdayN = 0;
 Reminder rems[MAX_REM]; int remN = 0;
@@ -528,7 +531,7 @@ void goFace() { view = V_FACE; interact(); }
 // ---------------------------------------------------------------- save / load
 String packTodos() { String s; for (int i = 0; i < todoN; i++) s += String(todos[i].done ? "1" : "0") + "|" + todos[i].text + "\n"; return s; }
 String packBdays() { String s; for (int i = 0; i < bdayN; i++) s += bdays[i].name + "|" + String(bdays[i].m) + "|" + String(bdays[i].d) + "\n"; return s; }
-String packRems()  { String s; for (int i = 0; i < remN; i++) s += String(rems[i].h) + "|" + String(rems[i].m) + "|" + rems[i].text + "\n"; return s; }
+String packRems()  { String s; for (int i = 0; i < remN; i++) s += String(rems[i].h) + "|" + String(rems[i].m) + "|" + rems[i].text + (rems[i].day ? "|" + String((unsigned long)rems[i].day) : String("")) + "\n"; return s; }
 
 void unpackLists() {
   String s = prefs.getString("todo", "");
@@ -561,7 +564,9 @@ void unpackLists() {
     int b1 = line.indexOf('|'), b2 = line.indexOf('|', b1 + 1); if (b1 < 0 || b2 < 0) continue;
     rems[remN].h = line.substring(0, b1).toInt();
     rems[remN].m = line.substring(b1 + 1, b2).toInt();
-    rems[remN].text = line.substring(b2 + 1);
+    int b3 = line.indexOf('|', b2 + 1);
+    rems[remN].text = b3 < 0 ? line.substring(b2 + 1) : line.substring(b2 + 1, b3);
+    rems[remN].day = b3 < 0 ? 0 : (uint32_t)line.substring(b3 + 1).toInt();
     remN++;
   }
 }
@@ -696,6 +701,7 @@ void stopAlarm() {
   M5.Speaker.setVolume(volume);
   setEmo(E_HAPPY, 2000);
   mornDay = nowClock().d; say("good morning!", 2500);
+  if (nowClock().h < 12) briefAt = millis() + 2500;
   interact();
 }
 void feed() { hunger = clamp100(hunger + 35); happiness = clamp100(happiness + 5); bond = clamp100(bond + 1); goFace(); startScene(SC_EAT); }
@@ -725,18 +731,34 @@ void celebrateIfBirthday() {
 }
 
 // ---------------------------------------------------------------- per-minute checks
+bool chatSpeak(const String& line);
+void remDel(int i);
+uint32_t dayKey(int y, int m, int d);
+String clock12(int h, int m);
+extern String ownerName;
+void remindersDue(const Clock& c) {
+  String now = "", late = "";
+  uint32_t today = dayKey(c.y, c.mo, c.d);
+  for (int i = 0; i < remN;) {
+    Reminder& r = rems[i];
+    bool time = r.h == c.h && r.m == c.mi;
+    bool due = time && (r.day <= 1 || r.day == today);
+    bool missed = r.day > 1 && (r.day < today || (r.day == today && r.h * 60 + r.m < c.h * 60 + c.mi));   // Mochi was off or busy then
+    if (due) now += (now.length() ? ", and " : "") + r.text;
+    else if (missed) late += (late.length() ? ", and " : "") + r.text + " (" + clock12(r.h, r.m) + ")";
+    if ((due && r.day != 1) || missed) remDel(i); else i++;
+  }
+  if (!now.length() && !late.length()) return;
+  saveLists();
+  String all = now + (now.length() && late.length() ? ". And earlier: " : "") + late;
+  showMessage(now.length() ? "reminder" : "you missed this one", all, false, S_REMIND, 3, SND_REMIND);
+  if (now.length()) chatSpeak("[excited] Psst" + (ownerName.length() ? ", " + ownerName : String("")) + "! You asked me to remind you... " + now + "!");
+}
+
 void minuteChecks(const Clock& c) {
   if (alarmOn && c.h == alarmH && c.mi == alarmM && !alarmRinging) startAlarm();
 
-  for (int i = 0; i < remN; i++) {
-    if (rems[i].h == c.h && rems[i].m == c.mi) {
-      String t = rems[i].text;
-      for (int j = i; j < remN - 1; j++) rems[j] = rems[j + 1];
-      remN--; saveLists();
-      showMessage("reminder", t, false, S_REMIND, 3, SND_REMIND);
-      break;
-    }
-  }
+  remindersDue(c);
   bool day = c.h >= 9 && c.h < 21;
   if (waterOn && day && millis() - lastWater > 90UL * 60000UL) {
     lastWater = millis();
@@ -1237,13 +1259,27 @@ void drawBubble(uint32_t now) {
   if (now >= bubbleUntil) return;
   uint16_t ec = eyeCol();
   cv.setFont(&fonts::FreeSerifBold9pt7b);
-  int tw = cv.textWidth(bubbleText.c_str()) + 22;
-  if (tw > W - 24) tw = W - 24;
+  const int maxW = W - 46;
+  String lines[4], word = "", line = "";                // up to four lines
+  int n = 0, wide = 0;
+  if (cv.textWidth(bubbleText.c_str()) <= maxW) lines[n++] = bubbleText;
+  else {
+    for (int i = 0; i <= (int)bubbleText.length() && n < 4; i++) {
+      char ch = i < (int)bubbleText.length() ? bubbleText[i] : ' ';
+      if (ch != ' ') { word += ch; continue; }
+      String test = line.length() ? line + " " + word : word;
+      if (line.length() && cv.textWidth(test.c_str()) > maxW) { lines[n++] = line; line = word; } else line = test;
+      word = "";
+    }
+    if (n < 4 && line.length()) lines[n++] = line;
+  }
+  for (int i = 0; i < n; i++) wide = max(wide, (int)cv.textWidth(lines[i].c_str()));
+  int tw = min(wide + 22, W - 24), th = 10 + n * 20;
   int bx = W - tw - 12, by = 12;
-  cv.fillRoundRect(bx, by, tw, 30, 14, ec);
-  cv.fillTriangle(bx + 18, by + 26, bx + 34, by + 26, bx + 14, by + 40, ec);
+  cv.fillRoundRect(bx, by, tw, th, 14, ec);
+  cv.fillTriangle(bx + 18, by + th - 4, bx + 34, by + th - 4, bx + 14, by + th + 10, ec);
   cv.setTextColor(C_BG);
-  cv.drawString(bubbleText.c_str(), bx + 11, by + 7);
+  for (int i = 0; i < n; i++) cv.drawString(lines[i].c_str(), bx + 11, by + 7 + i * 20);
 }
 
 void drawTimerPill(uint32_t now) {
@@ -1475,6 +1511,9 @@ void drawNotes(uint32_t now, int cy) {
     drawNote(x, cy - 40 - (int)(ph * 70), lerp565(C_BG, C_EYE, 1.0f - ph));
   }
 }
+#include "mochi_card.h"      // the SD card (keep this file next to mochi.ino)
+#include "mochi_memory.h"    // notes and finding things by name (keep this file next to mochi.ino)
+
 String musicTitle() {
   char b[72];
   portENTER_CRITICAL(&musMux);
@@ -1488,14 +1527,19 @@ String fitText(String s, int maxW) {
   while (s.length() > 1 && cv.textWidth((s + "...").c_str()) > maxW) s.remove(s.length() - 1);
   return s + "...";
 }
+String musicName(int i) { return i >= SONG_BASE ? songName(i - SONG_BASE) : String(STATIONS[constrain(i, 0, NSTATIONS - 1)][0]); }
+int musicAfter(int i, int d) {                         // the next song, or the next station
+  if (i >= SONG_BASE && songN > 0) return SONG_BASE + songAfter(i - SONG_BASE, d);
+  return i >= SONG_BASE ? 0 : (i + d + NSTATIONS) % NSTATIONS;
+}
 void drawMusicBar() {
   if (!musicOn || since(musicBarAt) > 6000) return;
   cv.fillRoundRect(8, H - 96, W - 16, 88, 14, C_PANEL);
   cv.drawRoundRect(8, H - 96, W - 16, 88, 14, C_TRACK);
   cv.setFont(&fonts::Font2);
   cv.setTextColor(C_EYE);
-  cv.drawString(fitText(STATIONS[musicStation][0], W - 44).c_str(), 22, H - 90);
-  String ti = musicTitle();
+  cv.drawString(fitText(musicName(musicStation), W - 44).c_str(), 22, H - 90);
+  String ti = musicStation >= SONG_BASE ? String("from your SD card, ") + String(songN) + (songN == 1 ? " song" : " songs") : musicTitle();
   cv.setTextColor(C_INK);
   cv.drawString(fitText(ti.length() ? ti : String("tuning in..."), W - 44).c_str(), 22, H - 72);
   button(16, H - 50, 82, 38, "Prev", false);
@@ -1503,7 +1547,7 @@ void drawMusicBar() {
   button(222, H - 50, 82, 38, "Next", false);
 }
 
-// ---------------------------------------------------------------- music: internet radio (ESP8266Audio, as in M5Unified's example)
+// ---------------------------------------------------------------- music: internet radio and songs from the SD card (ESP8266Audio, as in M5Unified's example)
 void musMeta(void* cb, const char* type, bool isUnicode, const char* str) {
   (void)cb; (void)isUnicode;
   if (strcmp(type, "StreamTitle") == 0) {
@@ -1521,6 +1565,10 @@ void musMonitor(void* arg, const int16_t* st, size_t frames) {     // how loud t
   musicLevel = sqrtf(sum / max(1, n)) * 4;
 }
 void musClose() {
+  if (musBuff && musFile && musicStation >= SONG_BASE) {        // remember the place, to carry on after a chat
+    uint32_t p = musFile->getPos(), l = musBuff->getFillLevel();
+    songAt = p > l ? p - l : 0;
+  }
   if (musDec) { musDec->stop(); delete musDec; musDec = nullptr; }
   if (musBuff) { musBuff->close(); delete musBuff; musBuff = nullptr; }
   if (musFile) { musFile->close(); delete musFile; musFile = nullptr; }
@@ -1547,20 +1595,27 @@ void musicTask(void* arg) {
     if (req == -1) { musClose(); musicLevel = 0; continue; }
     if (req >= 0) {
       musClose();
+      bool song = req >= SONG_BASE;
       musicStation = req; starved = false; confirmed = false;
       portENTER_CRITICAL(&musMux);
       musTitle[0] = 0;
       portEXIT_CRITICAL(&musMux);
-      musFile = new AudioFileSourceICYStream(STATIONS[req][1]);
+      if (song) {
+        char path[SONG_PATH] = "";
+        { WireLock l; if (req - SONG_BASE < songN && songPath) strlcpy(path, songPath[req - SONG_BASE], sizeof(path)); }
+        musFile = new SongFile(path, songSeek.exchange(0));
+      } else musFile = new AudioFileSourceICYStream(STATIONS[req][1]);
       bool ok = musFile->isOpen();
       if (ok) {
-        musFile->RegisterMetadataCB(musMeta, nullptr);
+        if (!song) musFile->RegisterMetadataCB(musMeta, nullptr);
         musBuff = new AudioFileSourceBuffer(musFile, musBufMem, MUS_BUF);
         uint8_t dummy;
         musBuff->read(&dummy, 0);
         bool to;
-        if (!musWaitFill(MUS_START, &to)) continue;    // another station was picked meanwhile
-        starved = to;
+        if (!song) {
+          if (!musWaitFill(MUS_START, &to)) continue;  // another station was picked meanwhile
+          starved = to;
+        }
         musDec = new AudioGeneratorMP3(musCodecMem, MUS_CODEC);
         ok = musDec->begin(musBuff, &musOut);
       }
@@ -1568,25 +1623,33 @@ void musicTask(void* arg) {
     } else if (musDec && musDec->isRunning()) {
       if (!confirmed && musOut.getRate() && musOut.getFrames() - framesAt >= musOut.getRate() * 2) { confirmed = true; fails = 0; }
       uint32_t lvl = musBuff->getFillLevel();
-      if (starved) { if (lvl >= (uint32_t)MUS_START) starved = false; }
+      if (musicStation >= SONG_BASE) {}                // the card is always quick enough
+      else if (starved) { if (lvl >= (uint32_t)MUS_START) starved = false; }
       else if (lvl < (uint32_t)MUS_LOW) { bool to; if (!musWaitFill(MUS_START, &to)) continue; starved = to; }
       if (musDec->loop()) continue;
       musDec->stop();
-      if (confirmed) { int none = -2; musReq.compare_exchange_strong(none, (musicStation + 1) % NSTATIONS); continue; }
+      if (confirmed) { int none = -2; musReq.compare_exchange_strong(none, musicAfter(musicStation, 1)); continue; }
     } else { vTaskDelay(20); continue; }
-    musClose();                                        // this station did not work: try the next one
+    musClose();                                        // this one did not work: try the next
     musicLevel = 0;
-    if (++fails >= NSTATIONS) { fails = 0; if (musicOn) { musicOn = false; musicFailed = true; } continue; }
+    if (++fails >= (musicStation >= SONG_BASE ? min(songN, 5) : NSTATIONS)) { fails = 0; if (musicOn) { musicOn = false; musicFailed = true; } continue; }
     vTaskDelay(300);
     int none = -2;
-    if (musicOn) musReq.compare_exchange_strong(none, (musicStation + 1) % NSTATIONS);
+    if (musicOn) musReq.compare_exchange_strong(none, musicAfter(musicStation, 1));
   }
 }
+extern bool chatTaskRunning;
+int resumeWhat = -1;                                   // what was playing when you started talking
+uint32_t resumeAt = 0, resumeSince = 0;
+bool musicChosen = false;                              // you picked something since Mochi woke up
 void musicPlay(int i, bool greet) {
-  if (!wifiUp) { goFace(); setEmo(E_CONFUSED, 1800); talk(SND_NOWIFI); say("no wi-fi :(", 1800); return; }
-  if (i < 0 || i >= NSTATIONS) i = 0;
-  WiFi.setSleep(false);                                // steadier streaming
-  musicOn = true; musicFailed = false;
+  resumeWhat = -1;
+  bool song = i >= SONG_BASE;
+  if (song && i - SONG_BASE >= songN) { song = false; i = 0; }
+  if (!song && !wifiUp) { goFace(); setEmo(E_CONFUSED, 1800); talk(SND_NOWIFI); say("no wi-fi :(", 1800); return; }
+  if (!song && (i < 0 || i >= NSTATIONS)) i = 0;
+  if (!song) WiFi.setSleep(false);                     // steadier streaming
+  musicOn = true; musicFailed = false; musicChosen = true;
   musReq = i; musicStation = i;
   musicBarAt = millis();
   scene = SC_NONE;
@@ -1597,7 +1660,51 @@ void musicStop() {
   if (!musicOn) return;
   musicOn = false; musReq = -1; musicLevel = 0;
 }
-void musicStep(int d) { musicPlay((musicStation + d + NSTATIONS) % NSTATIONS, false); }
+void musicQuiet() {                                    // stop, and wait until the song's file is closed
+  musicStop();
+  for (int i = 0; i < 100 && musFile; i++) delay(5);
+}
+void cardAgain() {                                     // look at the card again: new songs, or a card that just went in
+  bool there;
+  { WireLock l; there = cardOk && SD.exists("/songs"); }
+  if (there) { songsScan(); return; }
+  if (chatTaskRunning || songJobOn) return;
+  musicQuiet();
+  if (!musFile && cardMount()) notesLoad();
+}
+void musicStep(int d) { songSeek = 0; musicPlay(musicAfter(musicStation, d), false); }
+// "play music": what you had last, or your own songs if there are any
+void musicDefault(bool greet) {
+  songSeek = 0;
+  if (!musicChosen && songN > 0) musicPlay(SONG_BASE + songOrder[0], greet);
+  else musicPlay(musicStation, greet);
+}
+void radioPlay(bool greet) { musicPlay(musicStation >= SONG_BASE ? 0 : (int)musicStation, greet); }
+bool songsPlay(const String& what, bool greet) {       // "" plays any song; false when there is nothing to play
+  if (songN < 1) cardAgain();                          // the card may have gone in just now
+  if (songN < 1) return false;
+  int i = -1;
+  if (what.length()) { i = findByName(what, songN, songName); if (i < 0) return false; }
+  else i = songOrder[random(0, songN)];
+  songSeek = 0;
+  musicPlay(SONG_BASE + i, greet);
+  return true;
+}
+void musicHold() {                                     // you want to talk: pause, and carry on afterwards
+  if (!musicOn) return;
+  resumeWhat = musicStation; resumeSince = 0;
+  musicStop();
+}
+void resumeTick(uint32_t now) {
+  if (resumeWhat < 0) return;
+  if (sleeping || alarmRinging) { resumeWhat = -1; return; }
+  if (view != V_FACE || scene != SC_NONE || micOn || M5.Speaker.isPlaying()) { resumeSince = 0; return; }
+  if (!resumeSince) { resumeSince = now ? now : 1; return; }
+  if (since(resumeSince) < 900) return;
+  int w = resumeWhat;
+  if (w >= SONG_BASE) songSeek = songAt.load();
+  musicPlay(w, false);
+}
 
 // ---------------------------------------------------------------- voice commands (Espressif's offline recognizer, runs on the cube)
 // Hold your hand in front of Mochi's chin (or press Talk in the menu), wait for "yes?", then say a command.
@@ -1605,14 +1712,14 @@ enum VoiceCmd {
   VC_FEED, VC_BATH, VC_SLEEP, VC_WAKE, VC_MUSIC, VC_MUSIC_STOP, VC_NEXT, VC_DANCE, VC_TIME, VC_WEATHER,
   VC_TIMER1, VC_TIMER3, VC_TIMER5, VC_TIMER10, VC_TIMER15, VC_TIMER20, VC_TIMER30, VC_TIMER_STOP, VC_FOCUS,
   VC_PLAY, VC_RPS, VC_EIGHT, VC_REFLEX, VC_TODO, VC_LOVE, VC_GOOD, VC_CUTE, VC_HOW, VC_HELLO, VC_WINK,
-  VC_LAUGH, VC_LOUDER, VC_SOFTER, VC_HOME, VC_COUNT
+  VC_LAUGH, VC_LOUDER, VC_SOFTER, VC_HOME, VC_SONGS, VC_RADIO, VC_COUNT
 };
 // what Mochi shows in its speech bubble when it understood you
 const char* VC_LABELS[VC_COUNT] = {
   "snack time!", "bath time!", "sleepy...", "i'm up!", "music!", "music off", "next one!", "dance!", "the time", "the weather",
   "1 min timer", "3 min timer", "5 min timer", "10 min timer", "15 min timer", "20 min timer", "30 min timer", "timer off", "focus time!",
   "let's play!", "rock paper scissors!", "magic 8-ball", "reflex game", "your list", "love you too!", "thank you!", "eep!", "i'm great!", "hi!", "wink!",
-  "hehehe", "louder!", "softer", "okay!"
+  "hehehe", "louder!", "softer", "okay!", "your songs!", "radio time!"
 };
 // the phrases Mochi understands (several ways to say each thing)
 const sr_cmd_t VOICE_CMDS[] = {
@@ -1620,7 +1727,8 @@ const sr_cmd_t VOICE_CMDS[] = {
   {VC_BATH, "take a bath"}, {VC_BATH, "bath time"}, {VC_BATH, "time for a bath"},
   {VC_SLEEP, "go to sleep"}, {VC_SLEEP, "good night"}, {VC_SLEEP, "take a nap"},
   {VC_WAKE, "wake up"}, {VC_WAKE, "good morning"},
-  {VC_MUSIC, "play music"}, {VC_MUSIC, "play some music"}, {VC_MUSIC, "play a song"}, {VC_MUSIC, "turn on the radio"},
+  {VC_MUSIC, "play music"}, {VC_MUSIC, "play some music"}, {VC_RADIO, "turn on the radio"}, {VC_RADIO, "play the radio"},
+  {VC_SONGS, "play my songs"}, {VC_SONGS, "play a song"},
   {VC_MUSIC_STOP, "stop the music"}, {VC_MUSIC_STOP, "stop music"}, {VC_MUSIC_STOP, "turn off the radio"},
   {VC_NEXT, "next song"}, {VC_NEXT, "next station"}, {VC_NEXT, "change the song"},
   {VC_DANCE, "dance"}, {VC_DANCE, "let's dance"}, {VC_DANCE, "show me your moves"},
@@ -1718,6 +1826,19 @@ void chatTick(uint32_t now);
 void chatCancel();
 bool chatCan();
 extern bool chatTaskRunning;
+extern int chatFallback;
+void groqWarm();
+bool followUp = false;                        // listening again after a reply, without a new hover
+int followN = 0;
+uint32_t bubbleHold = 0;                      // keep showing this bubble while listening again
+int heardCmd = -1;                            // a command heard inside a longer sentence
+void listenFollow() {                         // your turn again
+  if (!introDone || alarmRinging || listenState != LS_IDLE || srState.load() != 1 || !recBuf) return;
+  followUp = true; followN++;
+  bubbleHold = bubbleUntil;
+  srHeard = -1; srTimeout = false; heardCmd = -1;
+  listenState = LS_PREP; listenT0 = millis();
+}
 void listenRequest() {
   if (!introDone || alarmRinging || listenState != LS_IDLE) return;
   if (chatTaskRunning) { say("one sec...", 1200); return; }
@@ -1725,11 +1846,13 @@ void listenRequest() {
   if (srState.load() < 0) { goFace(); setEmo(E_SAD, 1800); talk(SND_CANTHEAR); return; }
   if (srState.load() == 0) { goFace(); say("ears warming up...", 1800); return; }
   if (sleeping) wake();
-  musicStop();
+  musicHold();
   scene = SC_NONE;
   goFace();
   setEmo(E_LISTEN, 0);
   talk(SND_LISTEN);                           // "yes?"
+  groqWarm();                                 // call Groq already, so the answer comes sooner
+  followUp = false; followN = 0; bubbleHold = 0; heardCmd = -1;
   srHeard = -1; srTimeout = false;
   listenState = LS_PREP; listenT0 = millis();
 }
@@ -1752,9 +1875,11 @@ void doVoiceCommand(int c) {
     case VC_BATH: wash(); break;
     case VC_SLEEP: goSleep(SW_NAP); break;
     case VC_WAKE: setEmo(E_EXCITED, 1500); talk(SND_OHHI); break;
-    case VC_MUSIC: musicPlay(musicStation, true); break;
-    case VC_MUSIC_STOP: musicStop(); setEmo(E_HAPPY, 1200); talk(SND_OKAY); break;
-    case VC_NEXT: musicPlay((musicStation + 1) % NSTATIONS, true); break;
+    case VC_MUSIC: musicDefault(true); break;
+    case VC_RADIO: radioPlay(true); break;
+    case VC_SONGS: if (!songsPlay("", true)) { setEmo(E_SHY, 2500); talk(SND_DUNNO); say(cardOk ? "no songs on my card yet" : "I can't find an SD card", 3000); } break;
+    case VC_MUSIC_STOP: resumeWhat = -1; musicStop(); setEmo(E_HAPPY, 1200); talk(SND_OKAY); break;
+    case VC_NEXT: songSeek = 0; musicPlay(musicAfter(musicStation, 1), true); break;
     case VC_DANCE: startScene(SC_DANCE); break;
     case VC_TIME: case VC_WEATHER: view = V_CLOCK; talk(SND_HEREYOUGO); break;
     case VC_TIMER1: case VC_TIMER3: case VC_TIMER5: case VC_TIMER10: case VC_TIMER15: case VC_TIMER20: case VC_TIMER30: {
@@ -1789,7 +1914,8 @@ void listenTick(uint32_t now) {
   if (listenState == LS_IDLE) return;
   lastInteract = now;
   if (listenState == LS_PREP) {               // wait for "yes?" to finish, then hand the wiring to the microphone
-    if (since(listenT0) > 250 && !M5.Speaker.isPlaying()) {
+    if (since(listenT0) > (followUp ? 700 : 250) && !M5.Speaker.isPlaying()) {
+      if (followUp) { emoUntil = 0; setEmo(E_LISTEN, 0); }
       M5.Speaker.end();
       M5.Mic.begin();
       micPrimed = false; micLevel = 0;
@@ -1799,7 +1925,7 @@ void listenTick(uint32_t now) {
       sr_set_mode(SR_MODE_COMMAND);
       sr_resume();
       listenState = LS_ON; listenT0 = now;
-    } else if (since(listenT0) > 3000) {      // the speaker never went quiet: give up quietly
+    } else if (since(listenT0) > (followUp ? 6000 : 3000)) {      // the speaker never went quiet: give up quietly
       listenState = LS_IDLE; setEmo(E_IDLE, 500);
     }
     return;
@@ -1809,17 +1935,21 @@ void listenTick(uint32_t now) {
   bool srGaveUp = srTimeout.exchange(false);
   bool canChat = chatCan() && recBuf;
   bool done;
+  // a command inside a longer sentence ("add dance class to my list"), or a timer: let the chat understand the whole of it
+  if (heard >= 0 && canChat && (recVoiceMs > 1500 || (heard >= VC_TIMER1 && heard <= VC_TIMER30))) { heardCmd = heard; heard = -1; }
   if (heard >= 0) done = true;                // a command: do it right away, offline
   else if (canChat) {                         // anything else: wait until you finish your sentence
     bool spoke = recVoiceMs >= 250;
-    done = (spoke && recLastVoice && since(recLastVoice) > 900) || since(listenT0) > 10000 || (!spoke && since(listenT0) > 5000);
+    done = (spoke && recLastVoice && since(recLastVoice) > 900) || since(listenT0) > 10000 || (!spoke && since(listenT0) > (heardCmd >= 0 ? 1200 : followUp ? 4500 : 5000));
   } else done = srGaveUp || since(listenT0) > 7000;
   if (!done) return;
   micToSpeaker();
   listenState = LS_IDLE;
   emoUntil = 0;
   if (heard >= 0) doVoiceCommand(heard);
-  else if (canChat && recVoiceMs >= 400) { listenState = LS_CHAT; interact(); chatBegin(); }
+  else if (canChat && recVoiceMs >= 400) { chatFallback = heardCmd; listenState = LS_CHAT; interact(); chatBegin(); }
+  else if (heardCmd >= 0) doVoiceCommand(heardCmd);
+  else if (followUp) setEmo(E_IDLE, 300);     // nothing more to say: that's fine
   else { setEmo(E_CONFUSED, 1800); talk(SND_DIDNTGET); }
 }
 void listenCancel() {
@@ -1840,6 +1970,7 @@ void drawListening(uint32_t now, int cy) {     // little sound bars that move wi
     cv.fillRoundRect(W / 2 + i * 16 - 4, by - (int)(h / 2), 8, (int)h, 4, ec);
   }
   if (listenState == LS_ON && (now / 500) % 2 == 0) cv.fillCircle(20, 20, 6, C_HEART);       // "recording" dot
+  if (now < bubbleHold || (followUp && listenState == LS_PREP)) return;
   say(listenState == LS_ON ? "listening..." : "yes?", 300);
 }
 #include "mochi_chat.h"      // AI chat (keep this file next to mochi.ino)
@@ -2039,6 +2170,7 @@ void drawClock(uint32_t now) {
   drawBubble(now);
 }
 
+int todoPage = 0;
 void drawTodo() {
   cv.fillSprite(C_PANEL);
   backButton();
@@ -2047,26 +2179,32 @@ void drawTodo() {
   cv.drawString("To-do", 90, 10);
   cv.setFont(&fonts::Font2);
   if (todoN == 0) {
+    todoPage = 0;
     cv.setTextColor(C_DIM);
     cv.drawCentreString("Nothing here yet.", W / 2, 100);
-    cv.drawCentreString("Add to-dos from the Mochi app.", W / 2, 122);
+    cv.drawCentreString(chatCan() ? "Say: add milk to my list" : "Add to-dos from the Mochi app.", W / 2, 122);
     return;
   }
-  for (int i = 0; i < todoN && i < 6; i++) {
-    int y = 48 + i * 31;
+  int pages = (todoN + 5) / 6;
+  if (todoPage >= pages) todoPage = 0;
+  if (pages > 1) button(W - 84, 8, 74, 30, (String(todoPage + 1) + "/" + String(pages) + "  >").c_str(), false);
+  for (int k = 0; k < 6 && todoPage * 6 + k < todoN; k++) {
+    int i = todoPage * 6 + k, y = 48 + k * 31;
     cv.fillRoundRect(10, y, W - 20, 27, 8, C_TRACK);
     cv.drawRoundRect(20, y + 6, 15, 15, 4, C_EYE);
     if (todos[i].done) cv.fillRoundRect(23, y + 9, 9, 9, 2, C_EYE);
     cv.setTextColor(todos[i].done ? C_DIM : C_INK);
-    cv.drawString(todos[i].text.c_str(), 44, y + 5);
+    cv.setFont(&fonts::Font2);
+    cv.drawString(fitText(todos[i].text, W - 66).c_str(), 44, y + 5);
   }
 }
 void todoTouch(const m5::touch_detail_t& t) {
   if (!tapEv) return;
   int tx = tapX, ty = tapY;
   if (hit(tx, ty, 10, 8, 64, 30)) { goFace(); return; }
-  for (int i = 0; i < todoN && i < 6; i++) {
-    int y = 48 + i * 31;
+  if (todoN > 6 && hit(tx, ty, W - 84, 4, 78, 38)) { todoPage = (todoPage + 1) % ((todoN + 5) / 6); return; }
+  for (int k = 0; k < 6 && todoPage * 6 + k < todoN; k++) {
+    int i = todoPage * 6 + k, y = 48 + k * 31;
     if (hit(tx, ty, 10, y, W - 20, 27)) {
       todos[i].done = !todos[i].done;
       if (todos[i].done) { CHIME_THEN(S_DONE, SND_DONE); happiness = clamp100(happiness + 3); bond = clamp100(bond + 0.5f); }
@@ -2093,7 +2231,7 @@ void playTouch(const m5::touch_detail_t& t) {
   if (hit(tx, ty, 20, 50, W - 40, 40)) { view = V_RPS; rpsMe = -1; }
   if (hit(tx, ty, 20, 96, W - 40, 40)) { view = V_REFLEX; reflexState = 0; }
   if (hit(tx, ty, 20, 142, W - 40, 40)) { view = V_EIGHT; eightAnswer = ""; }
-  if (hit(tx, ty, 20, 188, W - 40, 40)) { if (musicOn) { goFace(); musicBarAt = millis(); } else musicPlay(musicStation, true); }
+  if (hit(tx, ty, 20, 188, W - 40, 40)) { if (musicOn) { goFace(); musicBarAt = millis(); } else musicDefault(true); }
 }
 
 const char* RPS[3] = {"Rock", "Paper", "Scissors"};
@@ -2412,7 +2550,7 @@ const char APP_HTML[] PROGMEM =
   "small{color:var(--dim)}\n"
   "</style></head><body>\n"
   "<h1>Mochi</h1><div class=\"sub\" id=\"st\">connecting...</div>\n"
-  "<nav id=\"tabs\"><button data-t=\"home\" class=\"on\">Home</button><button data-t=\"time\">Time</button><button data-t=\"lists\">Lists</button><button data-t=\"look\">Look</button><button data-t=\"msg\">Message</button></nav>\n"
+  "<nav id=\"tabs\"><button data-t=\"home\" class=\"on\">Home</button><button data-t=\"time\">Time</button><button data-t=\"lists\">Lists</button><button data-t=\"songs\">Songs</button><button data-t=\"mem\">Memory</button><button data-t=\"look\">Look</button><button data-t=\"msg\">Message</button></nav>\n"
   "\n"
   "<section id=\"home\">\n"
   " <div class=\"card\"><div class=\"big\" id=\"mood\">...</div><small id=\"age\"></small>\n"
@@ -2423,7 +2561,7 @@ const char APP_HTML[] PROGMEM =
   "  <button onclick=\"act('play')\">Games</button><button onclick=\"act('clock')\">Clock</button>\n"
   "  <button onclick=\"act('todo')\">Show to-do</button><button onclick=\"act('face')\">Face</button></div></div>\n"
   " <div class=\"card\"><h2>Music</h2><small id=\"mnow\"></small><div class=\"grid\" id=\"mus\"></div>\n"
-  "  <div class=\"grid\"><button onclick=\"api('music?stop=1')\">Stop music</button><button onclick=\"api('music?next=1')\">Next station</button></div></div>\n"
+  "  <div class=\"grid\"><button onclick=\"api('music?stop=1')\">Stop music</button><button onclick=\"api('music?next=1')\">Next</button></div></div>\n"
   " <div class=\"card\"><h2>Make Mochi feel</h2><div class=\"grid\" id=\"moods\"></div></div>\n"
   "</section>\n"
   "\n"
@@ -2433,18 +2571,37 @@ const char APP_HTML[] PROGMEM =
   "  <div class=\"row\" style=\"margin-top:10px\"><button onclick=\"api('focus')\">Focus 25 + break 5</button></div><small id=\"tleft\"></small></div>\n"
   " <div class=\"card\"><h2>Alarm</h2><div class=\"row\"><input id=\"al\" type=\"time\" value=\"07:00\">\n"
   "  <button class=\"pri\" onclick=\"setAlarm(1)\">Set</button><button onclick=\"setAlarm(0)\">Turn off</button></div><small id=\"alst\"></small></div>\n"
-  " <div class=\"card\"><h2>Reminders</h2><div class=\"row\"><input id=\"rt\" type=\"time\"><input id=\"rx\" type=\"text\" maxlength=\"40\" placeholder=\"Call the bank\"></div>\n"
-  "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addRem()\">Add reminder</button></div><ul id=\"rems\"></ul></div>\n"
+  " <div class=\"card\"><h2>Reminders</h2><div class=\"row\"><input id=\"rt\" type=\"time\"><input id=\"rx\" type=\"text\" maxlength=\"60\" placeholder=\"Call the bank\"></div>\n"
+  "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addRem()\">Add reminder</button><button id=\"rd\" onclick=\"this.classList.toggle('on')\">Every day</button></div><ul id=\"rems\"></ul></div>\n"
   " <div class=\"card\"><h2>Healthy nudges</h2><div class=\"row\">\n"
   "  <button id=\"wat\" onclick=\"tog('water')\">Water every 90 min</button><button id=\"str\" onclick=\"tog('stretch')\">Stretch every 2 h</button></div>\n"
   "  <small>Only between 9 am and 9 pm.</small></div>\n"
   "</section>\n"
   "\n"
   "<section id=\"lists\" class=\"hide\">\n"
-  " <div class=\"card\"><h2>To-do</h2><div class=\"row\"><input id=\"tx\" type=\"text\" maxlength=\"40\" placeholder=\"Buy groceries\"><button class=\"pri\" onclick=\"addTodo()\">Add</button></div><ul id=\"todos\"></ul></div>\n"
+  " <div class=\"card\"><h2>To-do</h2><div class=\"row\"><input id=\"tx\" type=\"text\" maxlength=\"60\" placeholder=\"Buy groceries\"><button class=\"pri\" onclick=\"addTodo()\">Add</button></div><ul id=\"todos\"></ul></div>\n"
   " <div class=\"card\"><h2>Birthdays</h2><div class=\"row\"><input id=\"bn\" type=\"text\" maxlength=\"20\" placeholder=\"Name\"><input id=\"bd\" type=\"date\"></div>\n"
   "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addBday()\">Add birthday</button></div><ul id=\"bdays\"></ul>\n"
   "  <small>Mochi tells you the day before at 10 am and celebrates on the day.</small></div>\n"
+  "</section>\n"
+  "\n"
+  "<section id=\"songs\" class=\"hide\">\n"
+  " <div class=\"card\"><h2>Your songs</h2><small id=\"snow\"></small>\n"
+  "  <div class=\"row\" style=\"margin:10px 0\"><button class=\"pri\" onclick=\"$('sf').click()\">Add songs from this phone</button><button onclick=\"songs('play=any')\">Shuffle</button><button onclick=\"api('music?stop=1').then(loadSongs)\">Stop</button></div>\n"
+  "  <input id=\"sf\" type=\"file\" accept=\".mp3,audio/mpeg\" multiple style=\"display:none\" onchange=\"sendSongs(this)\">\n"
+  "  <div class=\"track hide\" id=\"spb\"><div class=\"fill\" id=\"spf\" style=\"width:0\"></div></div><small id=\"sjob\"></small>\n"
+  "  <ul id=\"slist\"></ul></div>\n"
+  " <div class=\"card\"><h2>From a link</h2><div class=\"row\"><input id=\"slk\" type=\"text\" placeholder=\"https://.../song.mp3\"><button onclick=\"addLink()\">Get it</button></div>\n"
+  "  <small>A direct link to an .mp3 file. Spotify, Apple Music and YouTube links don't work: their songs are locked.</small></div>\n"
+  " <div class=\"card\"><h2>From a computer</h2><small>Put the SD card in a computer, copy .mp3 files into the songs folder, and put the card back.</small>\n"
+  "  <div class=\"row\" style=\"margin-top:10px\"><button onclick=\"songs('scan=1')\">Look at the card again</button></div></div>\n"
+  "</section>\n"
+  "\n"
+  "<section id=\"mem\" class=\"hide\">\n"
+  " <div class=\"card\"><h2>What Mochi calls you</h2><div class=\"row\"><input id=\"own\" type=\"text\" maxlength=\"24\" placeholder=\"Your name\"><button class=\"pri\" onclick=\"mem('name='+encodeURIComponent(v('own').trim()))\">Save</button></div></div>\n"
+  " <div class=\"card\"><h2>What Mochi remembers</h2><div class=\"row\"><input id=\"nx\" type=\"text\" maxlength=\"120\" placeholder=\"My sister is called Mia\"><button class=\"pri\" onclick=\"addNote()\">Add</button></div>\n"
+  "  <ul id=\"nlist\"></ul><small id=\"nst\"></small></div>\n"
+  " <div class=\"card\"><h2>Talking</h2><div class=\"row\"><button id=\"kl\" onclick=\"mem('keep='+(N.keep?0:1))\">Keep listening after a reply</button><button id=\"br\" onclick=\"mem('brief='+(N.brief?0:1))\">Morning brief</button></div></div>\n"
   "</section>\n"
   "\n"
   "<section id=\"look\" class=\"hide\">\n"
@@ -2472,7 +2629,7 @@ const char APP_HTML[] PROGMEM =
   "let S={};\n"
   "document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{\n"
   " document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));\n"
-  " ['home','time','lists','look','msg'].forEach(t=>$(t).classList.toggle('hide',t!==b.dataset.t));});\n"
+  " ['home','time','lists','songs','mem','look','msg'].forEach(t=>$(t).classList.toggle('hide',t!==b.dataset.t));if(b.dataset.t==='songs')loadSongs();if(b.dataset.t==='mem')loadNotes();});\n"
   "async function api(p){try{const r=await fetch('/api/'+p);S=await r.json();render();}catch(e){$('st').textContent='Mochi is not reachable';}}\n"
   "function act(a){api('act?a='+a)}\n"
   "function el(tag,txt,cls){const e=document.createElement(tag);if(txt!=null)e.textContent=txt;if(cls)e.className=cls;return e}\n"
@@ -2482,16 +2639,41 @@ const char APP_HTML[] PROGMEM =
   "$('shapes').append(...SHAPES.map((s,i)=>{const b=el('button',s);b.dataset.i=i;b.onclick=()=>api('set?shape='+i);return b}));\n"
   "function setCol(c){api('set?color='+c.replace('#',''))}\n"
   "function setAlarm(on){const [h,m]=v('al').split(':');api('alarm?on='+on+'&h='+(+h)+'&m='+(+m))}\n"
-  "function addRem(){const t=v('rt');if(!t||!v('rx').trim())return;const [h,m]=t.split(':');api('rem?h='+(+h)+'&m='+(+m)+'&t='+encodeURIComponent(v('rx')));$('rx').value=''}\n"
+  "function addRem(){const t=v('rt');if(!t||!v('rx').trim())return;const [h,m]=t.split(':');api('rem?h='+(+h)+'&m='+(+m)+'&daily='+($('rd').classList.contains('on')?1:0)+'&t='+encodeURIComponent(v('rx')));$('rx').value='';$('rd').classList.remove('on')}\n"
   "function addTodo(){if(!v('tx').trim())return;api('todo?add='+encodeURIComponent(v('tx')));$('tx').value=''}\n"
   "function addBday(){const d=v('bd');if(!d||!v('bn').trim())return;const p=d.split('-');api('bday?n='+encodeURIComponent(v('bn'))+'&m='+(+p[1])+'&d='+(+p[2]));$('bn').value=''}\n"
   "function tog(w){api('set?'+w+'='+(S[w]?0:1))}\n"
   "function sendMsg(){if(!v('mt').trim())return;api('msg?t='+encodeURIComponent(v('mt')));$('mt').value='';$('ms').textContent='Sent!';setTimeout(()=>$('ms').textContent='',2500)}\n"
   "function pad(n){return String(n).padStart(2,'0')}\n"
+  "let N={},G={songs:[]},sending=false;\n"
+  "async function get(p){try{const r=await fetch('/api/'+p);return await r.json()}catch(e){$('st').textContent='Mochi is not reachable';return null}}\n"
+  "async function mem(p){const j=await get('notes?'+(p||''));if(!j)return;N=j;if(document.activeElement!==$('own'))$('own').value=N.name;\n"
+  " $('kl').classList.toggle('on',!!N.keep);$('br').classList.toggle('on',!!N.brief);\n"
+  " $('nst').textContent=N.notes.length+' of '+N.max+'. Kept '+(N.card?'on the SD card':'inside the cube')+' as plain text, and sent to Groq when you chat.';\n"
+  " $('nlist').replaceChildren(...N.notes.map((t,i)=>{const li=el('li');const x=el('button','Forget','x');x.onclick=()=>mem('del='+i);li.append(el('span',t),x);return li}))}\n"
+  "function loadNotes(){mem('')}\n"
+  "function addNote(){if(!v('nx').trim())return;mem('add='+encodeURIComponent(v('nx')));$('nx').value=''}\n"
+  "async function songs(p){const j=await get('songs?'+(p||''));if(!j)return;G=j;\n"
+  " $('snow').textContent=!G.card?'No SD card found.':G.now>=0?'Playing '+G.songs[G.now]:G.songs.length?G.songs.length+(G.songs.length==1?' song':' songs')+' on the card':'No songs yet. Add some .mp3 files.';\n"
+  " if(!sending)$('sjob').textContent=G.err||G.job||'';\n"
+  " $('slist').replaceChildren(...G.songs.map((t,i)=>{const li=el('li');const b=el('button','Play','x'+(G.now===i?' pri':''));b.onclick=()=>songs('play='+i);const x=el('button','Remove','x');x.onclick=()=>{if(confirm('Remove '+t+' from the card?'))songs('del='+i)};li.append(el('span',t),b,x);return li}));\n"
+  " if(G.busy)setTimeout(loadSongs,1500)}\n"
+  "function loadSongs(){songs('')}\n"
+  "async function addLink(){if(!v('slk').trim())return;await songs('link='+encodeURIComponent(v('slk').trim()));if(!G.err){$('slk').value='';setTimeout(loadSongs,1200)}}\n"
+  "async function sendSongs(inp){const fs=[...inp.files];if(!fs.length||sending)return;sending=true;$('spb').classList.remove('hide');let note='';\n"
+  " for(const [k,f] of fs.entries()){let at=0,bad=0;\n"
+  "  if(!/[.]mp3$/i.test(f.name)){note+=f.name+': only .mp3 files work. ';continue}\n"
+  "  while(at<f.size){let j=null;\n"
+  "   try{const r=await fetch('/api/song/put?n='+encodeURIComponent(f.name)+'&at='+at+'&total='+f.size,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f.slice(at,at+65536)});j=await r.json()}catch(e){}\n"
+  "   if(j&&j.ok){at+=65536;bad=0;const p=Math.min(100,Math.round(at/f.size*100));$('spf').style.width=p+'%';$('sjob').textContent='Song '+(k+1)+' of '+fs.length+': '+f.name+' '+p+'%'}\n"
+  "   else{if(j&&j.err&&j.err!=='again'){note+=f.name+': '+j.err+' ';break}\n"
+  "    if(++bad>4){note+=f.name+': the connection dropped. ';break}\n"
+  "    if(j&&j.err==='again')at=j.at<=f.size?j.at:0;await new Promise(r=>setTimeout(r,800))}}}\n"
+  " sending=false;inp.value='';$('spb').classList.add('hide');await songs('');if(note)$('sjob').textContent=note}\n"
   "function render(){\n"
   " $('st').textContent='Connected. '+S.time+(S.temp>-50?'  |  '+Math.round(S.temp)+' C':'');\n"
   " $('mood').textContent='Mochi is '+S.emo;\n"
-  " $('mnow').textContent=S.music?('Playing '+S.stations[S.si]+(S.title?'  |  '+S.title:'')):'Pick a station. Mochi will put on its headphones.';\n"
+  " $('mnow').textContent=S.music?('Playing '+(S.song||S.stations[S.si]+(S.title?'  |  '+S.title:''))):'Pick a station. Mochi will put on its headphones.';\n"
   " $('mus').replaceChildren(...S.stations.map((n,i)=>{const b=el('button',n,S.music&&S.si===i?'pri':'');b.onclick=()=>api('music?i='+i);return b}));\n"
   " $('age').textContent=S.age>=0?'Age: '+S.age+' days  |  battery '+S.batt+'%':'';\n"
   " const bars=[['Hunger',S.hunger],['Energy',S.energy],['Happy',S.happy],['Clean',S.clean],['Bond',S.bond]];\n"
@@ -2506,9 +2688,9 @@ const char APP_HTML[] PROGMEM =
   " document.querySelectorAll('#shapes button').forEach(b=>b.classList.toggle('on',+b.dataset.i===S.shape));\n"
   " $('todos').replaceChildren(...S.todos.map((t,i)=>{const li=el('li',null,t.d?'done':'');const c=el('button',t.d?'Undo':'Done','x');c.onclick=()=>api('todo?tog='+i);const x=el('button','Remove','x');x.onclick=()=>api('todo?del='+i);li.append(el('span',t.t),c,x);return li}));\n"
   " $('bdays').replaceChildren(...S.bdays.map((b,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('bday?del='+i);li.append(el('span',b.n+'  |  '+b.d+'/'+b.m),x);return li}));\n"
-  " $('rems').replaceChildren(...S.rems.map((r,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('rem?del='+i);li.append(el('span',pad(r.h)+':'+pad(r.m)+'  '+r.t),x);return li}));\n"
+  " $('rems').replaceChildren(...S.rems.map((r,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('rem?del='+i);li.append(el('span',pad(r.h)+':'+pad(r.m)+'  '+r.t+(r.w?'  ('+r.w+')':'')),x);return li}));\n"
   "}\n"
-  "api('state');setInterval(()=>api('state'),4000);\n"
+  "api('state');setInterval(()=>{if(!sending)api('state')},4000);\n"
   "</script></body></html>\n";
 
 #include "mochi_setup_page.h"   // the Wi-Fi and AI keys page (keep this file next to mochi.ino)
@@ -2542,7 +2724,7 @@ void sendState() {
   j += ",\"temp\":" + String(tempC, 1) + ",\"batt\":" + String(M5.Power.getBatteryLevel());
   j += ",\"age\":" + String(age);
   j += ",\"time\":\"" + pad2(c.h) + ":" + pad2(c.mi) + "\"";
-  j += ",\"music\":" + String(musicOn ? 1 : 0) + ",\"si\":" + String((int)musicStation) + ",\"title\":\"" + jsonEsc(musicTitle()) + "\",\"stations\":[";
+  j += ",\"music\":" + String(musicOn ? 1 : 0) + ",\"si\":" + String((int)musicStation) + ",\"song\":\"" + (musicStation >= SONG_BASE ? jsonEsc(songName(musicStation - SONG_BASE)) : String("")) + "\",\"title\":\"" + jsonEsc(musicTitle()) + "\",\"stations\":[";
   for (int i = 0; i < NSTATIONS; i++) j += String(i ? "," : "") + "\"" + jsonEsc(STATIONS[i][0]) + "\"";
   j += "]";
   j += ",\"todos\":[";
@@ -2550,7 +2732,7 @@ void sendState() {
   j += "],\"bdays\":[";
   for (int i = 0; i < bdayN; i++) j += String(i ? "," : "") + "{\"n\":\"" + jsonEsc(bdays[i].name) + "\",\"m\":" + String(bdays[i].m) + ",\"d\":" + String(bdays[i].d) + "}";
   j += "],\"rems\":[";
-  for (int i = 0; i < remN; i++) j += String(i ? "," : "") + "{\"h\":" + String(rems[i].h) + ",\"m\":" + String(rems[i].m) + ",\"t\":\"" + jsonEsc(rems[i].text) + "\"}";
+  for (int i = 0; i < remN; i++) j += String(i ? "," : "") + "{\"h\":" + String(rems[i].h) + ",\"m\":" + String(rems[i].m) + ",\"w\":\"" + dayWord(rems[i].day) + "\",\"t\":\"" + jsonEsc(rems[i].text) + "\"}";
   j += "]}";
   server.send(200, "application/json", j);
 }
@@ -2600,9 +2782,44 @@ void setupServer() {
   server.on("/api/music", []() {
     interact();
     if (server.hasArg("stop")) musicStop();
-    else if (server.hasArg("next")) { if (musicOn) musicStep(1); else musicPlay(musicStation, true); }
-    else if (server.hasArg("i")) musicPlay(server.arg("i").toInt(), !musicOn);
+    else if (server.hasArg("next")) { if (musicOn) musicStep(1); else musicDefault(true); }
+    else if (server.hasArg("i")) { songSeek = 0; musicPlay(server.arg("i").toInt(), !musicOn); }
     sendState();
+  });
+  server.on("/api/notes", []() {
+    if (server.hasArg("add")) { if (noteAdd(server.arg("add"))) { notesSave(); say("noted!", 1800); talk(SND_OKAY); } }
+    if (server.hasArg("del")) noteDel(server.arg("del").toInt());
+    if (server.hasArg("name")) { ownerName = cleanText(server.arg("name"), 24); prefs.putString("name", ownerName); }
+    if (server.hasArg("keep")) { keepListening = server.arg("keep") == "1"; prefs.putBool("keep", keepListening); }
+    if (server.hasArg("brief")) { briefOn = server.arg("brief") == "1"; prefs.putBool("brief", briefOn); }
+    server.send(200, "application/json", notesJson());
+  });
+  server.on("/api/songs", []() {
+    String err = "";
+    if (server.hasArg("scan")) cardAgain();
+    if (server.hasArg("play")) { interact(); if (server.arg("play") == "any") songsPlay("", !musicOn); else { songSeek = 0; musicPlay(SONG_BASE + server.arg("play").toInt(), !musicOn); } }
+    if (server.hasArg("del")) { musicQuiet(); resumeWhat = -1; if (!songDelete(server.arg("del").toInt())) err = "That song is playing or can't be removed. Try again."; }
+    if (server.hasArg("link") && !songFetch(server.arg("link"))) err = !cardOk ? "Mochi has no SD card." : songJobOn ? "One song at a time, please." : "That doesn't look like a link.";
+    String j = String("{\"card\":") + (cardOk ? "1" : "0") + ",\"job\":\"" + jsonEsc(songJob) + "\",\"busy\":" + (songJobOn ? "1" : "0") + ",\"err\":\"" + jsonEsc(err) +
+               "\",\"now\":" + String(musicOn && musicStation >= SONG_BASE ? musicStation - SONG_BASE : -1) + ",\"songs\":[";
+    for (int i = 0; i < songN; i++) j += String(i ? "," : "") + "\"" + jsonEsc(songName(i)) + "\"";
+    server.send(200, "application/json", j + "]}");
+  });
+  server.on("/api/song/put", HTTP_POST, []() {         // one piece of a song from the phone
+    String name = cleanFileName(server.arg("n"));
+    uint32_t at = server.arg("at").toInt(), total = server.arg("total").toInt();
+    bool ok = pieceBuf && pieceN && songPiece(name, at, total, pieceBuf, pieceN);
+    interact();
+    if (ok) say(at + pieceN >= total ? "new song!" : "getting a song... " + String((int)((uint64_t)(at + pieceN) * 100 / max((uint32_t)1, total))) + "%", 2500);
+    if (ok && at + pieceN >= total) { setEmo(E_EXCITED, 1800); if (!musicOn) talk(SND_NICE); }
+    if ((!ok || at + pieceN >= total) && pieceBuf) { free(pieceBuf); pieceBuf = nullptr; }
+    pieceN = 0;
+    server.send(200, "application/json", String("{\"ok\":") + (ok ? "1" : "0") + ",\"at\":" + String(putAt) + ",\"err\":\"" + jsonEsc(putErr) + "\"}");
+  }, []() {
+    HTTPRaw& r = server.raw();
+    if (r.status == RAW_START) { pieceN = 0; if (!pieceBuf) pieceBuf = (uint8_t*)ps_malloc(PIECE); }
+    else if (r.status == RAW_WRITE && pieceBuf) { if (pieceN + r.currentSize <= PIECE) { memcpy(pieceBuf + pieceN, r.buf, r.currentSize); pieceN += r.currentSize; } }
+    else if (r.status == RAW_ABORTED) pieceN = 0;
   });
 
   server.on("/api/act", []() {
@@ -2656,10 +2873,7 @@ void setupServer() {
     sendState();
   });
   server.on("/api/todo", []() {
-    if (server.hasArg("add") && todoN < MAX_TODO) {
-      String t = cleanText(server.arg("add"), 40);
-      if (t.length()) { todos[todoN].text = t; todos[todoN].done = false; todoN++; say("added to my list!", 2000); talk(SND_ADDED); }
-    }
+    if (server.hasArg("add") && todoAdd(server.arg("add"))) { say("added to my list!", 2000); talk(SND_ADDED); }
     if (server.hasArg("tog")) {
       int i = server.arg("tog").toInt();
       if (i >= 0 && i < todoN) { todos[i].done = !todos[i].done; if (todos[i].done) { CHIME_THEN(S_DONE, SND_DONE); goFace(); setEmo(E_EXCITED, 1500); } }
@@ -2685,9 +2899,10 @@ void setupServer() {
     sendState();
   });
   server.on("/api/rem", []() {
-    if (server.hasArg("t") && remN < MAX_REM) {
-      String t = cleanText(server.arg("t"), 40);
-      if (t.length()) { rems[remN].h = constrain(server.arg("h").toInt(), 0, 23); rems[remN].m = constrain(server.arg("m").toInt(), 0, 59); rems[remN].text = t; remN++; say("I'll remind you!", 2000); }
+    if (server.hasArg("t")) {
+      uint8_t h, m; uint32_t day;
+      String w = pad2(constrain((int)server.arg("h").toInt(), 0, 23)) + ":" + pad2(constrain((int)server.arg("m").toInt(), 0, 59));
+      if (parseWhen(server.arg("daily") == "1" ? "daily " + w : w, h, m, day) && remAdd(server.arg("t"), h, m, day)) say("I'll remind you!", 2000);
     }
     if (server.hasArg("del")) {
       int i = server.arg("del").toInt();
@@ -2757,6 +2972,30 @@ void goodMorning(const Clock& c) {
   if (sleeping) { sleeping = false; sleepWhy = SW_NONE; }
   view = V_FACE; interact(); setEmo(E_EXCITED, 2600); talk(SND_YAWN, SND_HI);
   say(rainy() ? "morning! take an umbrella" : (weatherCode == 0 || weatherCode == 1) ? "good morning! it's sunny" : "good morning!", 3500);
+  briefAt = millis() + 2500;
+}
+// The morning brief, spoken: the day, the weather, your to-dos and what's coming up today.
+String briefLine(const Clock& c) {
+  String s = "[cheerful] Good morning" + (ownerName.length() ? ", " + ownerName : String("")) + "! It's " + weekday(c) + ".";
+  if (tempC > -50) s += " " + String((int)roundf(tempC)) + " degrees outside" + (rainy() ? ", and rainy! Umbrella!" : ".");
+  String l = ""; int open = 0, said = 0;
+  for (int i = 0; i < todoN; i++) if (!todos[i].done) { open++; if (said < 3 && s.length() + l.length() + todos[i].text.length() < 130) { l += (said ? ", " : "") + todos[i].text; said++; } }
+  if (open) s += " " + String(open) + (open == 1 ? " thing" : " things") + " to do" + (l.length() ? ": " + l : String("")) + (open > said && said ? "..." : ".");
+  int best = -1;
+  for (int i = 0; i < remN; i++) {
+    bool today = rems[i].day <= 1 || rems[i].day == dayKey(c.y, c.mo, c.d);
+    if (today && rems[i].h * 60 + rems[i].m > c.h * 60 + c.mi && (best < 0 || rems[i].h * 60 + rems[i].m < rems[best].h * 60 + rems[best].m)) best = i;
+  }
+  if (best >= 0 && s.length() + rems[best].text.length() < 165) s += " And at " + clock12(rems[best].h, rems[best].m) + ", " + rems[best].text + ".";
+  if (!open && best < 0) s += " Nothing on your list... yay!";
+  return s;
+}
+void briefTick(uint32_t now, const Clock& c) {
+  if (!briefAt || now < briefAt) return;
+  if (since(briefAt) > 60000 || !briefOn || !c.ok || !chatCan() || musicOn) { briefAt = 0; return; }
+  if (listenState != LS_IDLE || M5.Speaker.isPlaying() || view != V_FACE) return;      // wait for a quiet moment
+  briefAt = 0;
+  chatSpeak(briefLine(c));
 }
 
 // Lonely: after two quiet hours in the daytime Mochi calls out, three times a day at most.
@@ -2811,6 +3050,12 @@ void setup() {
   setClockFromUpload();
   loadState();
   loadKeys();
+  ownerName = prefs.getString("name", OWNER_NAME);
+  keepListening = prefs.getBool("keep", true);
+  briefOn = prefs.getBool("brief", true);
+#ifndef MOCHI_SIM
+  wireSem = xSemaphoreCreateRecursiveMutex();
+#endif
 
   C_BG     = M5.Display.color565(0, 0, 0);
   C_EYE    = rgbTo565(eyeRGB);
@@ -2852,6 +3097,8 @@ void setup() {
 
   ltrInit();
   randomSeed(esp_random());
+  cardMount();
+  notesLoad();
   wifiStart();
   voiceInit();                                         // loads the speech models in the background
 
@@ -2871,14 +3118,35 @@ void setup() {
 // Type in the serial monitor to test without speaking:
 //   say how was your day     Mochi answers as if it had heard that (all three Groq steps run)
 //   net                      Wi-Fi signal and free memory
+//   card / songs [name] / next / stop     the SD card and the songs on it
+//   get <link to an .mp3>    download a song to the card
+//   note a | b | c / notes   add things Mochi remembers, or list them
+//   lists / brief            to-dos and reminders, the morning brief
 //   tls small / tls big      where secure connections keep their buffers
 void serialTick() {
   static String line;
   while (Serial.available()) {
     char ch = Serial.read();
-    if (ch != '\n' && ch != '\r') { if (line.length() < 200) line += ch; continue; }
+    if (ch != '\n' && ch != '\r') { if (line.length() < 1200) line += ch; continue; }
     line.trim();
     if (line == "net") netReport("now");
+    else if (line == "card") { cardAgain(); Serial.printf("[card] %s, %u MB, %d songs, %d notes\n", cardOk ? "ready" : "not found", (unsigned)cardMB, songN, noteN); for (int i = 0; i < songN; i++) Serial.printf("  %d. %s\n", i + 1, songName(i).c_str()); }
+    else if (line.startsWith("note ")) {                         // several at once: note one | two | three
+      String r = line.substring(5) + "|";
+      for (int a = 0, b; (b = r.indexOf('|', a)) >= 0; a = b + 1) noteAdd(r.substring(a, b));
+      notesSave(); Serial.printf("[memory] %d notes\n", noteN);
+    }
+    else if (line == "notes") { for (int i = 0; i < noteN; i++) Serial.printf("  - %s\n", notes[i].c_str()); }
+    else if (line.startsWith("name ")) { ownerName = cleanText(line.substring(5), 24); prefs.putString("name", ownerName); Serial.printf("[memory] name: %s\n", ownerName.c_str()); }
+    else if (line.startsWith("get ")) Serial.println(songFetch(line.substring(4)) ? "[card] getting it" : "[card] can't get that now");
+    else if (line == "songs" || line.startsWith("songs ")) Serial.println(songsPlay(line.substring(5), false) ? "[music] playing" : "[music] nothing found");
+    else if (line == "next") musicStep(1);
+    else if (line == "stop") { resumeWhat = -1; musicStop(); }
+    else if (line == "brief") Serial.println(chatSpeak(briefLine(nowClock())) ? briefLine(nowClock()).c_str() : "[chat] busy");
+    else if (line == "lists") {
+      for (int i = 0; i < todoN; i++) Serial.printf("  [%c] %s\n", todos[i].done ? 'x' : ' ', todos[i].text.c_str());
+      for (int i = 0; i < remN; i++) Serial.printf("  %s %s: %s\n", dayWord(rems[i].day).c_str(), clock12(rems[i].h, rems[i].m).c_str(), rems[i].text.c_str());
+    }
     else if (line == "tls small" || line == "tls big") { if (!chatTaskRunning && !keyBusy) tlsBig = line == "tls big"; Serial.printf("[net] tls %s\n", tlsBig ? "big" : "small"); }
     else if (line.startsWith("say ")) {
       if (!chatCan() || listenState != LS_IDLE || chatTaskRunning || !introDone) Serial.println("[chat] can't test now: busy, offline or no key");
@@ -2886,8 +3154,9 @@ void serialTick() {
         if (!recBuf) recBuf = (int16_t*)ps_malloc(REC_MAX * sizeof(int16_t));
         if (recBuf) {
           if (sleeping) wake();
-          musicStop(); scene = SC_NONE; goFace();
+          musicHold(); scene = SC_NONE; goFace(); followUp = false; followN = 0;
           recLen = 32000; memset(recBuf, 0, recLen * 2);       // two quiet seconds, so the upload is real too
+          chatFallback = -1;
           chatTyped = line.substring(4);
           listenState = LS_CHAT; interact(); chatBegin();
         }
@@ -2910,7 +3179,9 @@ void loop() {
   if (!introDone) runIntro(now);
   sceneTick(now);
   listenTick(now);
-  if (musicFailed.exchange(false)) { goFace(); setEmo(E_SAD, 2200); talk(SND_AWW); say("radio is not answering", 2500); }
+  if (musicFailed.exchange(false)) { goFace(); setEmo(E_SAD, 2200); talk(SND_AWW); say(musicStation >= SONG_BASE ? "I can't play these songs" : "radio is not answering", 2500); }
+  if (listenState == LS_IDLE) resumeTick(now);
+  groqTick(now);
 
   // ---- needs ----
   static uint32_t lastNeeds = now;
@@ -2927,6 +3198,7 @@ void loop() {
   Clock c = nowClock();
   if (introDone && c.ok && c.mi != lastMin) { lastMin = c.mi; minuteChecks(c); }
   if (mochiTimerEnd && now >= mochiTimerEnd) timerDone();
+  if (introDone) briefTick(now, c);
 
   // ---- alarm ringing: louder and louder ----
   if (alarmRinging) {
@@ -3141,7 +3413,7 @@ void loop() {
     cv.setTextColor(lerp565(C_BG, C_DIM, eyeFade));
     cv.drawCentreString(MOCHI_VERSION, W / 2, H - 20);
   }
-  cv.pushSprite(0, 0);
+  { WireLock l; cv.pushSprite(0, 0); }                 // the card shares these wires
 
   frameMs = frameMs * 0.95f + (millis() - frameStart) * 0.05f;
   uint32_t spent = millis() - frameStart;

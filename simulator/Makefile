@@ -5,7 +5,7 @@
 FW = ../firmware/mochi
 VOICE ?= 0
 CXX ?= g++
-FLAGS = -std=gnu++17 -O1 -w -I. -DMOCHI_SIM -I$(FW) -DMOCHI_VOICE=$(VOICE)
+FLAGS = $(EXTRA) -std=gnu++17 -O1 -w -I. -DMOCHI_SIM -I$(FW) -DMOCHI_VOICE=$(VOICE)
 
 all: sim
 	./sim

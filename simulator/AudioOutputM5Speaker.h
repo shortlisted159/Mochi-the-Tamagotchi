@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <cstring>
 #include <atomic>
-struct AudioFileSource { virtual ~AudioFileSource(){} virtual bool close(){return true;} };
+struct AudioFileSource { virtual ~AudioFileSource(){} virtual bool close(){return true;} virtual bool isOpen(){return false;} virtual uint32_t read(void*,uint32_t){return 0;} virtual uint32_t readNonBlock(void* d,uint32_t n){return read(d,n);} virtual bool seek(int32_t,int){return false;} virtual uint32_t getSize(){return 0;} virtual uint32_t getPos(){return 0;} virtual void RegisterMetadataCB(void(*)(void*,const char*,bool,const char*),void*){} };
 struct AudioOutput { virtual ~AudioOutput(){} };
-struct AudioFileSourceICYStream : AudioFileSource { AudioFileSourceICYStream(const char*){} bool isOpen(){return false;} void RegisterMetadataCB(void(*)(void*,const char*,bool,const char*),void*){} };
+struct AudioFileSourceICYStream : AudioFileSource { AudioFileSourceICYStream(const char*){} bool isOpen() override {return false;} };
 struct AudioFileSourceBuffer : AudioFileSource { AudioFileSourceBuffer(AudioFileSource*,void*,int){} uint32_t read(void*,uint32_t){return 0;} uint32_t getFillLevel(){return 0;} bool loop(){return true;} };
 struct AudioGenerator { virtual ~AudioGenerator(){} virtual bool begin(AudioFileSource*,AudioOutput*){return false;} virtual bool loop(){return false;} virtual bool stop(){return true;} virtual bool isRunning(){return false;} };
 struct AudioGeneratorMP3 : AudioGenerator { AudioGeneratorMP3(void*,int){} };
