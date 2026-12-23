@@ -142,7 +142,7 @@ String chatContext() {
     static const char* const MO[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
     static const int8_t T[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     int y = c.y - (c.mo < 3 ? 1 : 0), mo = constrain(c.mo, 1, 12);
-    s += String("Today is ") + WD[(y + y / 4 - y / 100 + y / 400 + T[mo - 1] + c.d) % 7] + ", " + c.d + " " + MO[mo - 1] + " " + c.y + ". ";
+    s += String("Today is ") + WD[(y + y / 4 - y / 100 + y / 400 + T[mo - 1] + c.d) % 7] + ", " + String(c.d) + " " + MO[mo - 1] + " " + String(c.y) + ". ";
   }
   s += String("It is ") + part + ", " + hm + ". You feel " + EMO_NAMES[emo] + ". ";
   s += "Tummy: " + needWord(hunger, "full", "fine", "hungry", "starving") + ". ";
