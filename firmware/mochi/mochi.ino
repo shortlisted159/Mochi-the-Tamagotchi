@@ -80,7 +80,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v5.0";
+const char* MOCHI_VERSION = "v5.0.2";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
@@ -731,7 +731,7 @@ void celebrateIfBirthday() {
 }
 
 // ---------------------------------------------------------------- per-minute checks
-bool chatSpeak(const String& line);
+void speakSoon(const String& line);
 void remDel(int i);
 uint32_t dayKey(int y, int m, int d);
 String clock12(int h, int m);
@@ -752,7 +752,7 @@ void remindersDue(const Clock& c) {
   saveLists();
   String all = now + (now.length() && late.length() ? ". And earlier: " : "") + late;
   showMessage(now.length() ? "reminder" : "you missed this one", all, false, S_REMIND, 3, SND_REMIND);
-  if (now.length()) chatSpeak("[excited] Psst" + (ownerName.length() ? ", " + ownerName : String("")) + "! You asked me to remind you... " + now + "!");
+  if (now.length()) speakSoon("[excited] Psst" + (ownerName.length() ? ", " + ownerName : String("")) + "! You asked me to remind you... " + now + "!");
 }
 
 void minuteChecks(const Clock& c) {
@@ -3036,6 +3036,9 @@ void runIntro(uint32_t now) {
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
+#ifndef MOCHI_SIM
+  Serial.setRxBufferSize(2048);                        // long test lines arrive whole
+#endif
   Serial.begin(115200);
   Serial.printf("\n[mochi] %s starting\n", MOCHI_VERSION);
 #ifndef MOCHI_SIM
@@ -3119,8 +3122,8 @@ void setup() {
 //   say how was your day     Mochi answers as if it had heard that (all three Groq steps run)
 //   net                      Wi-Fi signal and free memory
 //   card / songs [name] / next / stop     the SD card and the songs on it
-//   get <link to an .mp3>    download a song to the card
-//   note a | b | c / notes   add things Mochi remembers, or list them
+//   get <link to an .mp3>    download a song to the card (remove <name> takes one away)
+//   note a | b | c / notes / forget a     things Mochi remembers
 //   lists / brief            to-dos and reminders, the morning brief
 //   tls small / tls big      where secure connections keep their buffers
 void serialTick() {
@@ -3140,6 +3143,9 @@ void serialTick() {
     else if (line.startsWith("name ")) { ownerName = cleanText(line.substring(5), 24); prefs.putString("name", ownerName); Serial.printf("[memory] name: %s\n", ownerName.c_str()); }
     else if (line.startsWith("get ")) Serial.println(songFetch(line.substring(4)) ? "[card] getting it" : "[card] can't get that now");
     else if (line == "songs" || line.startsWith("songs ")) Serial.println(songsPlay(line.substring(5), false) ? "[music] playing" : "[music] nothing found");
+    else if (line.startsWith("remove ")) { int i = findByName(line.substring(7), songN, songName); musicQuiet(); Serial.println(i >= 0 && songDelete(i) ? "[card] removed" : "[card] not removed"); }
+    else if (line == "music") Serial.printf("[music] %s: %s, %u frames played, loudness %.2f, carries on from %u\n", musicOn ? "on" : "off", musicName(musicStation).c_str(), (unsigned)musOut.getFrames(), (float)musicLevel, (unsigned)songAt.load());
+    else if (line.startsWith("forget ")) { int i = noteFind(line.substring(7)); Serial.printf("[memory] %s\n", i < 0 ? "not found" : ("forgot: " + notes[i]).c_str()); noteDel(i); }
     else if (line == "next") musicStep(1);
     else if (line == "stop") { resumeWhat = -1; musicStop(); }
     else if (line == "brief") Serial.println(chatSpeak(briefLine(nowClock())) ? briefLine(nowClock()).c_str() : "[chat] busy");
@@ -3198,7 +3204,7 @@ void loop() {
   Clock c = nowClock();
   if (introDone && c.ok && c.mi != lastMin) { lastMin = c.mi; minuteChecks(c); }
   if (mochiTimerEnd && now >= mochiTimerEnd) timerDone();
-  if (introDone) briefTick(now, c);
+  if (introDone) { briefTick(now, c); speakTick(); }
 
   // ---- alarm ringing: louder and louder ----
   if (alarmRinging) {

@@ -29,10 +29,10 @@ void check(bool ok,const char*what){ printf("%s  %s\n", ok?"PASS":"FAIL", what);
 const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
 
 // ---- a pretend Groq for the chat checks
-int SIM_GROQ_STT=200, SIM_GROQ_LLM=200, SIM_GROQ_LLM_20B=200, SIM_GROQ_TTS=200; std::string SIM_GROQ_DO="", SIM_GROQ_TTSREQ, SIM_GROQ_ACTION="none", SIM_GROQ_MODELS, SIM_GROQ_LASTREQ, SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????";
+int SIM_GROQ_STT=200, SIM_GROQ_LLM=200, SIM_GROQ_LLM_20B=200, SIM_GROQ_TTS=200; std::string SIM_GROQ_HEARD="Hi Mochi, I had a long day.", SIM_GROQ_DO="", SIM_GROQ_TTSREQ, SIM_GROQ_ACTION="none", SIM_GROQ_MODELS, SIM_GROQ_LASTREQ, SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????";
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
   std::string p(path), b((const char*)body, len);
-  if (p=="audio/transcriptions") { if (b.find("whisper-large-v3-turbo")==std::string::npos || b.find("RIFF")==std::string::npos) return 400; if (SIM_GROQ_STT!=200) return SIM_GROQ_STT; *text=String("{\"text\":\" Hi Mochi, I had a long day.\"}"); return 200; }
+  if (p=="audio/transcriptions") { if (b.find("whisper-large-v3-turbo")==std::string::npos || b.find("RIFF")==std::string::npos) return 400; if (SIM_GROQ_STT!=200) return SIM_GROQ_STT; *text=String(("{\"text\":\" "+SIM_GROQ_HEARD+"\"}").c_str()); return 200; }
   if (p=="chat/completions") {
     SIM_GROQ_LASTREQ=b;
     size_t m=b.find("\"model\":\""); std::string model=b.substr(m+9, b.find('"',m+9)-m-9); SIM_GROQ_MODELS+=model+";";
@@ -360,6 +360,7 @@ int main(){
     { String line=chatLine; check(SD.exists(linePath(line).c_str()),"the spoken line is kept on the card"); goFace(); SIM_GROQ_TTSREQ=""; chatSpeak(line); chatTask((void*)(uintptr_t)chatGen.load()); check(SIM_GROQ_TTSREQ=="" && chatState.load()==CH_READY && chatPcmLen>20000,"next time it comes from the card, no internet used"); idle(1800); }
     SIM_RTC={{2026,12,24,0},{11,0,0}}; goFace(); idle(200); check(view==V_MSG && msgTitle=="you missed this one" && has(msgText.c_str(),"book tickets (10:00 am)") && remN==1,"a reminder that came while Mochi was off is told later, once");
     if (listenState!=LS_IDLE) listenCancel(); remN=0; saveLists(); goFace(); SIM_RTC={{2026,12,23,0},{14,30,0}}; idle(3000); emoUntil=0;
+    remAdd("water the plants",14,31,20261223); chatSpeak("[happy] A long story."); { uint32_t g=chatGen.load(); SIM_RTC.time.minutes=31; idle(100); check(view==V_MSG && chatLine=="[happy] A long story.","a reminder while Mochi is talking shows at once"); chatTask((void*)(uintptr_t)g); idle(2500); check(has(chatLine.c_str(),"water the plants"),"and is spoken right after"); g=chatGen.load(); chatTask((void*)(uintptr_t)g); idle(2500); } SIM_RTC.time.minutes=30; goFace(); idle(3000); emoUntil=0;
     // timers of any length, alarm
     ask("[happy] ok", R"({"a":"timer","what":"","when":"+7"})"); check(mochiTimerEnd && (mochiTimerEnd-millis())/60000==6,"a seven minute timer"); 
     ask("[happy] ok", R"({"a":"timer_stop"})"); check(!mochiTimerEnd,"and off again");
@@ -391,6 +392,7 @@ int main(){
     { int a=musicStation; std::map<int,int> seen; for (int i=0;i<songN;i++) { seen[musicStation]++; musicStep(1); } check((int)seen.size()==songN && musicStation==a,"next goes through every song once, shuffled"); int q=musicStation; musicStep(1); musicStep(-1); check(musicStation==q,"previous goes back"); }
     { int was=musicStation; songAt=54321; listenRequest(); check(!musicOn && resumeWhat==was,"talking pauses the song"); listenCancel(); idle(1500); check(musicOn && musicStation==was,"and it carries on afterwards"); check(songSeek.load()==54321,"from the same place"); songSeek=0; }
     ask("[happy] ok", R"({"a":"next"})"); check(musicOn && musicStation>=SONG_BASE,"\"next\" while a song plays");
+    { SIM_GROQ_HEARD="Play the next song."; int was=resumeWhat>=0?resumeWhat:(int)musicStation; ask("[happy] ok", (std::string("{\"a\":\"songs\",\"what\":\"")+musicName(was).c_str()+"\"}").c_str()); check(musicOn && musicStation!=was,"\"next song\" is never the same song, even when the AI names it"); SIM_GROQ_HEARD="Hi Mochi, I had a long day."; }
     ask("[happy] ok", R"({"a":"stop_music"})"); idle(2500); check(!musicOn && resumeWhat<0,"\"stop the music\" means stop");
     ask("[happy] ok", R"({"a":"songs","what":"bohemian rhapsody"})"); check(!musicOn && bubbleText=="I don't have that song","a song that isn't there is said honestly");
     ask("[happy] ok", R"({"a":"radio"})"); check(musicOn && musicStation<NSTATIONS,"the radio still works"); musicStop();

@@ -161,7 +161,7 @@ bool parseWhen(const String& s, uint8_t& h, uint8_t& m, uint32_t& day) {
     h = total % 1440 / 60; m = total % 60; day = dayKey(y, mo, d);
     return true;
   }
-  int k = s.lastIndexOf(':', s.length());
+  int k = s.lastIndexOf(':');
   if (k < 1) return false;
   int a = k; while (a > 0 && isdigit((unsigned char)s[a - 1]) && k - a < 2) a--;
   int hh = s.substring(a, k).toInt(), mm = s.substring(k + 1).toInt();

@@ -213,12 +213,13 @@ String chatSystemPrompt() {
     "- Let your needs show: hungry, sleepy or grubby Mochi says so.\n"
     "- If they ask the day, date, time or weather, say the real answer from above, clearly and first. If you don't know something, say so.\n"
     "- Their list, reminders, songs and what you remember are above: answer questions about them from there. Never invent any.\n"
-    "You can do things. Put each one in \"do\", only when they clearly ask for it. One object per thing (three groceries = three todo_add):\n"
+    "You can do things. These are only words to write inside the JSON, never tools or functions to call. Put each one in \"do\", only when they clearly ask for it. One object per thing (three groceries = three todo_add):\n"
     "todo_add (what: the task in a few words, without 'to-do'), todo_done (what), todo_remove (what), todo_clear_done, show_todo; "
-    "remind (what, when), remind_remove (what); alarm (when: HH:MM, the daily wake-up alarm), alarm_off; timer (when: +minutes), timer_stop, focus (25 minutes of focus); "
+    "remind (what: as you will say it to them, like 'call your mom', when), remind_remove (what); alarm (when: HH:MM, the daily wake-up alarm), alarm_off; timer (when: +minutes), timer_stop, focus (25 minutes of focus); "
     "remember (what: one short fact about them, like 'her sister is called Mia'), forget (what); "
-    "songs (what: the exact name from their songs, or empty for any), radio, next, stop_music, louder, softer; "
+    "songs (what: the exact name from their songs, or empty for any), radio, next (another song: Mochi's cube picks it), stop_music, louder, softer; "
     "feed, bath, sleep, dance, clock; end (they say bye, or that's all).\n"
+    "\"what\" is written from their side as short words, like 'call mom' or 'her favourite tea is ginger tea'. "
     "\"when\" is '" + isoDay(nowClock(), 0) + " HH:MM' with the right date and a 24-hour time, 'daily HH:MM', or '+N' for N minutes from now. "
     "A bare hour means the next one that makes sense: '5' in the afternoon is 17:00. If they want a reminder but give no time, ask when, and do nothing yet. "
     "Never say you did something unless it is in \"do\".\n"
@@ -407,12 +408,18 @@ HTTPClient* groqHttp = nullptr;
 volatile bool warmBusy = false;
 uint32_t groqUsed = 0;
 bool groqOpen() {
-  if (!groqNet) { groqNet = new NetworkClientSecure(); groqNet->useBuiltinCACertBundle(); groqNet->setHandshakeTimeout(10); }
+  if (!groqNet) { groqNet = new NetworkClientSecure(); groqNet->useBuiltinCACertBundle(); groqNet->setHandshakeTimeout(6); }
   if (!groqHttp) { groqHttp = new HTTPClient(); groqHttp->setReuse(true); groqHttp->setTimeout(25000); groqHttp->setConnectTimeout(8000); }
   groqUsed = millis();
   if (groqNet->connected()) return true;
   groqNet->stop();
-  return groqNet->connect("api.groq.com", 443, 8000) == 1;
+  for (int i = 0; i < 2; i++) {                              // a lost first packet otherwise costs the whole wait
+    uint32_t t0 = millis();
+    if (groqNet->connect("api.groq.com", 443, 4000) == 1) return true;
+    Serial.printf("[chat] try %d: no connection after %u ms (signal %d)\n", i + 1, (unsigned)(millis() - t0), (int)WiFi.RSSI());
+    vTaskDelay(pdMS_TO_TICKS(150));
+  }
+  return false;
 }
 void groqWarmTask(void* arg) {
   (void)arg;
@@ -573,6 +580,8 @@ void chatTask(void* arg) {
         ok = code == 200 && jsonString(content, "content", msg) && gen == chatGen.load() && parseReply(msg);
       }
       if (code == 200 && !ok) code = -3;
+      if (code == 200 && (low.indexOf("next") >= 0 || low.indexOf("skip") >= 0 || low.indexOf("another song") >= 0 || low.indexOf("change the song") >= 0))
+        for (int i = 0; i < chatActN; i++) if (chatActs[i].a == "songs") chatActs[i].a = "next";   // the AI likes to pick the same song again
       if (code == 200) {
         Serial.printf("[chat] says: %s  (mood %s)\n", chatSay.c_str(), chatMoodName.c_str());
         for (int i = 0; i < chatActN; i++) Serial.printf("[chat] does: %s \"%s\" %s\n", chatActs[i].a.c_str(), chatActs[i].what.c_str(), chatActs[i].when.c_str());
@@ -625,6 +634,16 @@ bool chatSpeak(const String& line) {
   listenState = LS_CHAT;
   chatStart();
   return true;
+}
+String soonLine;                                             // a reminder that came while Mochi was busy talking
+uint32_t soonAt = 0;
+void speakSoon(const String& line) { soonLine = line; soonAt = millis(); }
+void speakTick() {
+  if (!soonLine.length()) return;
+  if (since(soonAt) > 60000 || musicOn || !chatCan()) { soonLine = ""; return; }
+  if (listenState != LS_IDLE || chatTaskRunning || alarmRinging) return;
+  String l = soonLine; soonLine = "";
+  chatSpeak(l);
 }
 Emo emoByName(const String& n) {
   for (int i = 0; i < E_COUNT; i++) if (n == EMO_NAMES[i]) return (Emo)i;

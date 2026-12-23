@@ -9,7 +9,7 @@
 using std::min; using std::max;
 #define PROGMEM
 #define constrain(a,l,h) ((a)<(l)?(l):((a)>(h)?(h):(a)))
-struct String { int indexOf(const String&t,int from=0)const{auto p=s.find(t.s,from<0?0:from);return p==std::string::npos?-1:(int)p;} bool startsWith(const char*t)const{return s.rfind(t,0)==0;} bool startsWith(const String&t)const{return s.rfind(t.s,0)==0;} bool endsWith(const char*t)const{size_t n=strlen(t);return s.size()>=n&&s.compare(s.size()-n,n,t)==0;} int lastIndexOf(char c,int from)const{auto p=s.rfind(c,from);return p==std::string::npos?-1:(int)p;} void toLowerCase(){for(auto&c:s)c=tolower((unsigned char)c);}  std::string s;
+struct String { int indexOf(const String&t,int from=0)const{auto p=s.find(t.s,from<0?0:from);return p==std::string::npos?-1:(int)p;} bool startsWith(const char*t)const{return s.rfind(t,0)==0;} bool startsWith(const String&t)const{return s.rfind(t.s,0)==0;} bool endsWith(const char*t)const{size_t n=strlen(t);return s.size()>=n&&s.compare(s.size()-n,n,t)==0;} int lastIndexOf(char c)const{return s.empty()?-1:lastIndexOf(c,(int)s.size()-1);} int lastIndexOf(char c,int from)const{if(from>=(int)s.size())return -1; /* as on the cube */ auto p=s.rfind(c,from);return p==std::string::npos?-1:(int)p;} void toLowerCase(){for(auto&c:s)c=tolower((unsigned char)c);}  std::string s;
   String(){} String(const char*c):s(c?c:""){} String(const std::string&x):s(x){}
   String(int v):s(std::to_string(v)){} String(long v):s(std::to_string(v)){} String(unsigned v):s(std::to_string(v)){}
   String(unsigned long v):s(std::to_string(v)){} String(uint8_t v):s(std::to_string(v)){} String(float v,int d=2):s(std::to_string(v)){}

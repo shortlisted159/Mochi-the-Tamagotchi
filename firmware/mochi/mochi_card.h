@@ -36,7 +36,7 @@ bool isMp3(const String& p) {
   String l = p; l.toLowerCase();
   return l.endsWith(".mp3");
 }
-String fileOf(const String& p) { int s = p.lastIndexOf('/', p.length()); return s < 0 ? p : p.substring(s + 1); }
+String fileOf(const String& p) { int s = p.lastIndexOf('/'); return s < 0 ? p : p.substring(s + 1); }
 String songName(int i) {                     // "/songs/My_song.mp3" -> "My song"
   if (i < 0 || i >= songN || !songPath) return "";
   WireLock l;
@@ -246,7 +246,8 @@ void songFetchTask(void* arg) {
     else if (!h.begin(tls ? *(NetworkClient*)cs : *cp, url)) err = "That link doesn't work.";
     else {
       int code = h.GET(), len = h.getSize();
-      if (code != 200) err = "That link doesn't work (" + String(code) + ").";
+      if (code < 0) err = "Mochi can't reach that site from your Wi-Fi.";
+      else if (code != 200) err = "That link doesn't work (" + String(code) + ").";
       else if (len <= 0 || len > 60 * 1024 * 1024) err = "That link isn't a song file.";
       else {
         NetworkClient* st = h.getStreamPtr();
