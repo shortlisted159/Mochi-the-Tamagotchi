@@ -23,6 +23,7 @@ int chatDelta[4] = {0, 0, 0, 0};           // happy, full, energy, clean
 int16_t* chatPcm = nullptr;
 size_t chatPcmLen = 0;
 uint32_t chatRate = 24000;
+String chatTyped;                          // "say ..." from the serial monitor, for testing without speaking
 int chatFailCode = 0;                      // HTTP code or -1 no internet, -2 nothing heard, -3 reply unreadable, -4 no memory
 
 // the last few lines, so Mochi remembers what you were talking about
@@ -226,26 +227,38 @@ size_t stretchKeepPitch(const int16_t* x, size_t n, float f, int16_t* y, size_t 
   memset(acc, 0, (ymax + Wn) * sizeof(float));
   long prev = 0;
   size_t out = 0;
+  // the search runs in the fast memory with whole numbers: a coarse look every 6 samples, then a fine one around the best
+  const int L = 2 * D + 2 + Wn;
+  int16_t* seg = (int16_t*)malloc(L * 2);
+  int16_t* ref = (int16_t*)malloc((Wn / 4 + 1) * 2);
+  if (!seg || !ref) { free(seg); free(ref); free(win); free(acc); size_t m = min(n, ymax); memcpy(y, x, m * 2); return m; }
   for (long k = 0;; k++) {
+    if (k % 24 == 23) vTaskDelay(1);                         // let the rest of the cube breathe (a safety timer restarts it otherwise)
     long s = k * Hs, a = k * Ha, pos = 0;
     if (a + Wn + D >= (long)n || s + Wn >= (long)ymax) break;
     if (k > 0) {                                             // best match to how the last slice would have continued
-      long tgt = prev + Hs, best = a;
-      double bestC = -1e30;
-      long lo = max(0L, a - D), hi = min((long)n - Wn - 1, a + D);
-      for (long p = lo; p <= hi; p += 2) {
-        double c = 0;
-        for (int i = 0; i < Wn; i += 4) c += (double)x[p + i] * x[tgt + i];
+      long tgt = prev + Hs, lo = max(0L, a - D), hi = min((long)n - Wn - 1, a + D);
+      int len = (int)(hi - lo) + Wn, span = (int)(hi - lo), best = min((int)(a - lo), span), nr = 0;
+      memcpy(seg, x + lo, len * 2);
+      for (int i = 0; i < Wn; i += 4) ref[nr++] = x[tgt + i];
+      int32_t bestC = INT32_MIN;
+      auto match = [&](int p) {
+        int32_t c = 0;
+        const int16_t* q = seg + p;
+        for (int i = 0; i < nr; i++, q += 4) c += ((int32_t)*q * ref[i]) >> 8;
         if (c > bestC) { bestC = c; best = p; }
-      }
-      pos = best;
+      };
+      for (int p = 0; p <= span; p += 6) match(p);
+      int mid = best;
+      for (int p = max(0, mid - 5); p <= min(span, mid + 5); p++) if (p != mid) match(p);
+      pos = lo + best;
     }
     for (int i = 0; i < Wn; i++) acc[s + i] += x[pos + i] * win[i];
     prev = pos;
     out = s + Wn;
   }
   for (size_t i = 0; i < out; i++) { float v = acc[i]; y[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
-  free(win); free(acc);
+  free(seg); free(ref); free(win); free(acc);
   return out;
 }
 // read a WAV file: finds the format and the samples (16-bit mono or stereo)
@@ -285,9 +298,27 @@ struct PsramSink : public Stream {                           // collects a downl
   int peek() override { return -1; }
   void flush() override {}
 };
+// Secure connections need about 45 KB each. Mochi's ears already fill most of the small fast memory,
+// so these buffers go to the big memory (PSRAM) first.
+bool tlsBig = true;
+void* tlsCalloc(size_t n, size_t sz) {
+  size_t b = n * sz;
+  bool big = tlsBig && b >= 512;
+  void* p = heap_caps_calloc(1, b, (big ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL) | MALLOC_CAP_8BIT);
+  if (!p && tlsBig) p = heap_caps_calloc(1, b, (big ? MALLOC_CAP_INTERNAL : MALLOC_CAP_SPIRAM) | MALLOC_CAP_8BIT);
+  return p;
+}
+void tlsMemInit() { mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free); }
+void netReport(const char* what) {
+  Serial.printf("[net] %s: Wi-Fi %s, signal %d, fast memory %u KB (biggest piece %u KB), big memory %u KB\n", what,
+                WiFi.status() == WL_CONNECTED ? "up" : "down", (int)WiFi.RSSI(),
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+                (unsigned)(ESP.getFreePsram() / 1024));
+}
 // POST to Groq. Text answers go to *text, audio answers to *bin (big memory, caller frees)
 const int CHAT_NEEDS_TERMS = -20;
-int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
+int groqPostOnce(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen, bool& again) {
   NetworkClientSecure c;
   c.useBuiltinCACertBundle();
   HTTPClient h;
@@ -309,8 +340,23 @@ int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t le
       if (code == 400 && s.indexOf("terms") >= 0) code = CHAT_NEEDS_TERMS;    // the voice's terms aren't accepted yet
     }
   }
+  if (code < 0 && code != CHAT_NEEDS_TERMS) {
+    char why[100] = "";
+    int e = c.lastError(why, sizeof(why));
+    Serial.printf("[chat] %s: %s (%d), secure connection: %d %s\n", path, HTTPClient::errorToString(code).c_str(), code, e, why);
+    netReport("at that moment");
+    again = code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_SEND_HEADER_FAILED || code == HTTPC_ERROR_SEND_PAYLOAD_FAILED;
+  }
   h.end();
   return code < 0 && code != CHAT_NEEDS_TERMS ? -1 : code;
+}
+int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
+  uint32_t t0 = millis();
+  bool again = false;
+  int code = groqPostOnce(path, ctype, body, len, text, bin, binLen, again);
+  if (again) { vTaskDelay(pdMS_TO_TICKS(400)); code = groqPostOnce(path, ctype, body, len, text, bin, binLen, again); }   // one more try
+  Serial.printf("[chat] %s took %u ms\n", path, (unsigned)(millis() - t0));
+  return code;
 }
 #else
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen);   // the simulator answers
@@ -350,6 +396,7 @@ void chatTask(void* arg) {
   // 1. your words -> text
   code = transcribe(recBuf, recLen, heard);
   Serial.printf("[chat] heard (%d): %s\n", code, heard.c_str());
+  if (chatTyped.length()) { heard = chatTyped; chatTyped = ""; if (code == -3) code = 200; }   // a line typed in the serial monitor
   String low = heard; low.toLowerCase();
   if (code == 200 && (heard.length() < 2 || low == "you" || low == "thank you." || low.startsWith("thanks for watching"))) code = -2;   // Whisper's guesses for silence
   // 2. text -> Mochi's reply (a second free model if the first is out for today)
@@ -377,7 +424,9 @@ void chatTask(void* arg) {
       int16_t* out = (int16_t*)ps_malloc(cap * 2);
       if (!out) code = -4;
       else {
+        uint32_t t0 = millis();
         size_t m = stretchKeepPitch(pcm, cnt, CHAT_PITCH, out, cap, (int)rate);
+        Serial.printf("[chat] voice: %u ms of sound, shaped in %u ms\n", (unsigned)(cnt * 1000 / rate), (unsigned)(millis() - t0));
         int pk = 1;
         for (size_t i = 0; i < m; i++) pk = max(pk, abs((int)out[i]));
         float g = min(3.0f, 26000.0f / pk);                  // even loudness, like Mochi's own lines
@@ -437,7 +486,11 @@ void chatFailSay() {
   else if (c == 429) { setEmo(E_SLEEPY, 2500); talk(SND_YAWN); say("all talked out for now", 2500); }
   else if (c == -20) { setEmo(E_SHY, 4000); talk(SND_DUNNO); say("accept Groq voice terms", 4000); }
   else if (c == 401 || c == 403) { setEmo(E_SAD, 2500); talk(SND_DUNNO); say("my Groq key isn't working", 2500); }
-  else if (c == -1 || c >= 500 || c == 0) { setEmo(E_SAD, 2200); talk(SND_NOWIFI); say("can't reach the internet", 2200); }
+  else if (c == -1 || c >= 500 || c == 0) {
+    setEmo(E_SAD, 2500);
+    if (wifiUp) { talk(SND_DUNNO); say("couldn't reach Groq", 2500); }
+    else { talk(SND_NOWIFI); say("can't reach the internet", 2500); }
+  }
   else { setEmo(E_CONFUSED, 2000); talk(SND_DUNNO); }
   Serial.printf("[chat] didn't work (%d)\n", c);
 }

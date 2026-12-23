@@ -127,6 +127,10 @@ Mochi has four voices. Compare them in `extras/mochi-voice-picker.html` (downloa
 
 Keys: `groqKey()` and `geminiKey()` return the keys pasted on the setup page. For development you can instead put `#define GROQ_API_KEY "gsk_..."` and `#define GEMINI_API_KEY "AIza..."` in `firmware/mochi/secrets.h`; keys pasted on the phone win. Git ignores `secrets.h`, so keys stay off GitHub. The serial monitor shows `[chat] heard: ...` and `[chat] says: ...` for each reply.
 
+**Testing without speaking:** in the serial monitor type `say how was your day` and Mochi answers as if it had heard you. `net` shows the Wi-Fi signal and free memory. Groq's voice needs its terms accepted once at https://console.groq.com/playground?model=canopylabs/orpheus-v1-english (Mochi's screen says so if they are missing).
+
+**Memory:** secure connections need about 45 KB each, which does not fit next to the speech recognizer in the fast memory, so `tlsMemInit()` puts their buffers in PSRAM.
+
 ## How the voice was made
 
 See [`voice/README.md`](voice/README.md). In short: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) speaks each line, the [WORLD vocoder](https://github.com/mmorise/World) (via `pyworld`) makes it smaller, rounder and bouncier, and the result is stored in the firmware as 16 kHz 8-bit mu-law clips.

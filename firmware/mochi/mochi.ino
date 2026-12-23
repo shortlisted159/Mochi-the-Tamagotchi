@@ -27,6 +27,10 @@
 #include <esp_sntp.h>
 #include <DNSServer.h>
 #include <esp_wifi.h>
+#ifndef MOCHI_SIM
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
+#endif
 #include <esp_mac.h>
 #include <NetworkClientSecure.h>
 #include <atomic>
@@ -74,7 +78,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.4.1";
+const char* MOCHI_VERSION = "v4.4.3";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
@@ -2795,6 +2799,9 @@ void setup() {
   M5.begin(cfg);
   Serial.begin(115200);
   Serial.printf("\n[mochi] %s starting\n", MOCHI_VERSION);
+#ifndef MOCHI_SIM
+  tlsMemInit();
+#endif
   if (M5.Display.width() < M5.Display.height())
     M5.Display.setRotation((M5.Display.getRotation() + 1) & 3);
   W = M5.Display.width();
@@ -2860,7 +2867,40 @@ void setup() {
 // =====================================================================
 //                               LOOP
 // =====================================================================
+#ifndef MOCHI_SIM
+// Type in the serial monitor to test without speaking:
+//   say how was your day     Mochi answers as if it had heard that (all three Groq steps run)
+//   net                      Wi-Fi signal and free memory
+//   tls small / tls big      where secure connections keep their buffers
+void serialTick() {
+  static String line;
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch != '\n' && ch != '\r') { if (line.length() < 200) line += ch; continue; }
+    line.trim();
+    if (line == "net") netReport("now");
+    else if (line == "tls small" || line == "tls big") { if (!chatTaskRunning && !keyBusy) tlsBig = line == "tls big"; Serial.printf("[net] tls %s\n", tlsBig ? "big" : "small"); }
+    else if (line.startsWith("say ")) {
+      if (!chatCan() || listenState != LS_IDLE || chatTaskRunning || !introDone) Serial.println("[chat] can't test now: busy, offline or no key");
+      else {
+        if (!recBuf) recBuf = (int16_t*)ps_malloc(REC_MAX * sizeof(int16_t));
+        if (recBuf) {
+          if (sleeping) wake();
+          musicStop(); scene = SC_NONE; goFace();
+          recLen = 32000; memset(recBuf, 0, recLen * 2);       // two quiet seconds, so the upload is real too
+          chatTyped = line.substring(4);
+          listenState = LS_CHAT; interact(); chatBegin();
+        }
+      }
+    }
+    line = "";
+  }
+}
+#endif
 void loop() {
+#ifndef MOCHI_SIM
+  serialTick();
+#endif
   uint32_t frameStart = millis();
   M5.update();
   uint32_t now = millis();
