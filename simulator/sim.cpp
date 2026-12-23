@@ -295,6 +295,14 @@ int main(){
     SIM_GROQ_TTS=429; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);
     check(listenState==LS_IDLE && emo==E_SLEEPY && bubbleText=="all talked out for now","after the daily limit Mochi says it's all talked out");
     SIM_GROQ_TTS=200; idle(2600); emoUntil=0;
+    // the voice's terms aren't accepted yet, and Mochi knows today's date
+    listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
+    SIM_GROQ_TTS=-20; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);
+    check(listenState==LS_IDLE && emo==E_SHY && bubbleText=="accept Groq voice terms","when the voice's terms are missing, Mochi says so on screen");
+    SIM_GROQ_TTS=200; idle(4200); emoUntil=0;
+    { Clock c=nowClock(); struct tm t={}; t.tm_year=c.y-1900; t.tm_mon=c.mo-1; t.tm_mday=c.d; t.tm_hour=12; mktime(&t);
+      char w[40]; strftime(w,sizeof w,"Today is %A, ",&t); printf("      %s\n",chatContext().substring(0,40).c_str());
+      std::string x=chatContext().c_str(); check(c.ok && has(x,w) && has(x,std::to_string(c.y).c_str()),"the AI is told the right day and date"); }
     // a wrong key
     listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
     SIM_GROQ_STT=401; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);

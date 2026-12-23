@@ -74,7 +74,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v4.4";
+const char* MOCHI_VERSION = "v4.4.1";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 

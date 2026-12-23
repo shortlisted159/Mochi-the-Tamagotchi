@@ -136,7 +136,15 @@ String chatContext() {
   Clock c = nowClock();
   const char* part = c.h < 5 ? "the middle of the night" : c.h < 12 ? "morning" : c.h < 17 ? "afternoon" : c.h < 21 ? "evening" : "night";
   char hm[8]; snprintf(hm, sizeof(hm), "%02d:%02d", c.h, c.mi);
-  String s = String("It is ") + part + ", " + hm + ". You feel " + EMO_NAMES[emo] + ". ";
+  String s = "";
+  if (c.ok) {                                                // the date, so Mochi can answer "what day is it?"
+    static const char* const WD[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char* const MO[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+    static const int8_t T[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int y = c.y - (c.mo < 3 ? 1 : 0), mo = constrain(c.mo, 1, 12);
+    s += String("Today is ") + WD[(y + y / 4 - y / 100 + y / 400 + T[mo - 1] + c.d) % 7] + ", " + c.d + " " + MO[mo - 1] + " " + c.y + ". ";
+  }
+  s += String("It is ") + part + ", " + hm + ". You feel " + EMO_NAMES[emo] + ". ";
   s += "Tummy: " + needWord(hunger, "full", "fine", "hungry", "starving") + ". ";
   s += "Energy: " + needWord(energy, "lots", "okay", "low", "exhausted") + ". ";
   s += "Happiness: " + needWord(happiness, "very happy", "okay", "a bit sad", "very sad") + ". ";
@@ -162,6 +170,7 @@ String chatSystemPrompt() {
     "- Use ... for a thinking pause and commas for small breaths. End questions with ?, or ?? when extra curious or excited.\n"
     "- No emojis, no lists, nothing in asterisks.\n"
     "- Let your needs show: hungry, sleepy or grubby Mochi says so.\n"
+    "- If they ask the day, date, time or weather, say the real answer from above, clearly and first. If you don't know something, say so.\n"
     "Answer only with JSON: {\"say\": the line, \"mood\": one of happy, excited, love, laugh, curious, surprised, shy, smug, sad, crying, angry, scared, sleepy, confused, bored, idle, "
     "\"happy\": -10 to 10, \"full\": -10 to 10, \"energy\": -10 to 10, \"clean\": -10 to 10, "
     "\"action\": one of none, feed, bath, sleep, dance, music, stop_music, clock, timer_N where N is minutes}.\n"
@@ -277,6 +286,7 @@ struct PsramSink : public Stream {                           // collects a downl
   void flush() override {}
 };
 // POST to Groq. Text answers go to *text, audio answers to *bin (big memory, caller frees)
+const int CHAT_NEEDS_TERMS = -20;
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
   NetworkClientSecure c;
   c.useBuiltinCACertBundle();
@@ -294,10 +304,13 @@ int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t le
   } else if (code > 0) {
     String s = h.getString();
     if (code == 200 && text) *text = s;
-    else Serial.printf("[chat] %s: HTTP %d %s\n", path, code, s.substring(0, 160).c_str());
+    else {
+      Serial.printf("[chat] %s: HTTP %d %s\n", path, code, s.substring(0, 300).c_str());
+      if (code == 400 && s.indexOf("terms") >= 0) code = CHAT_NEEDS_TERMS;    // the voice's terms aren't accepted yet
+    }
   }
   h.end();
-  return code < 0 ? -1 : code;
+  return code < 0 && code != CHAT_NEEDS_TERMS ? -1 : code;
 }
 #else
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen);   // the simulator answers
@@ -422,6 +435,7 @@ void chatFailSay() {
   emoUntil = 0;
   if (c == -2) { setEmo(E_CONFUSED, 1800); talk(SND_DIDNTGET); }
   else if (c == 429) { setEmo(E_SLEEPY, 2500); talk(SND_YAWN); say("all talked out for now", 2500); }
+  else if (c == -20) { setEmo(E_SHY, 4000); talk(SND_DUNNO); say("accept Groq voice terms", 4000); }
   else if (c == 401 || c == 403) { setEmo(E_SAD, 2500); talk(SND_DUNNO); say("my Groq key isn't working", 2500); }
   else if (c == -1 || c >= 500 || c == 0) { setEmo(E_SAD, 2200); talk(SND_NOWIFI); say("can't reach the internet", 2200); }
   else { setEmo(E_CONFUSED, 2000); talk(SND_DUNNO); }
