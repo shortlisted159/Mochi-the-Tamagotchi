@@ -126,19 +126,32 @@ void notesLoad() {
 }
 int noteFind(const String& what) { return findByName(what, noteN, [](int i) { return notes[i]; }); }
 void noteDel(int i) { if (i < 0 || i >= noteN) return; for (int k = i; k < noteN - 1; k++) notes[k] = notes[k + 1]; noteN--; notes[noteN] = ""; notesSave(); }
+String studyJson(const Clock& c);
 String notesJson() {
   String j = "{\"name\":\"" + jsonEsc(ownerName) + "\",\"keep\":" + (keepListening ? "1" : "0") + ",\"brief\":" + (briefOn ? "1" : "0") +
-             ",\"card\":" + (cardOk ? "1" : "0") + ",\"max\":" + String(MAX_NOTES) + ",\"notes\":[";
+             ",\"card\":" + (cardOk ? "1" : "0") + ",\"max\":" + String(MAX_NOTES) + ",\"study\":" + studyJson(nowClock()) + ",\"notes\":[";
   for (int i = 0; i < noteN; i++) j += String(i ? "," : "") + "\"" + jsonEsc(notes[i]) + "\"";
   return j + "]}";
 }
 
 // ---------------------------------------------------------------- to-dos by name
-bool todoAdd(const String& raw) {
-  String t = cleanText(raw, TODO_LEN);
-  if (!t.length() || todoN >= MAX_TODO) return false;
-  todos[todoN].text = t; todos[todoN].done = false; todoN++;
-  return true;
+// 0 it doesn't fit, 1 added, 2 it was there already (a finished one opens again). `at` says where it is.
+int todoAdd(const String& raw, int* at = nullptr) {
+  String t = cleanText(raw, TODO_LEN), l = t;
+  if (!t.length()) return 0;
+  l.toLowerCase();
+  for (int i = 0; i < todoN; i++) {
+    String k = todos[i].text; k.toLowerCase();
+    if (k != l && !(matchScore(t, todos[i].text) > 0.93f && matchScore(todos[i].text, t) > 0.93f)) continue;   // "go to gym" and "going to the gym" are different enough to ask; "Gym." and "gym" are not
+    if (at) *at = i;
+    if (todos[i].done) { todos[i].done = false; if (todos[i].day != 1) { todos[i].day = 0; todos[i].ring = 0; } return 1; }
+    return 2;
+  }
+  if (todoN >= MAX_TODO) return 0;
+  todos[todoN].text = t; todos[todoN].done = false; todos[todoN].day = 0; todos[todoN].h = todos[todoN].m = todos[todoN].ring = 0;
+  if (at) *at = todoN;
+  todoN++;
+  return 1;
 }
 void todoDel(int i) { if (i < 0 || i >= todoN) return; for (int k = i; k < todoN - 1; k++) todos[k] = todos[k + 1]; todoN--; }
 int todoFind(const String& what, bool openFirst) {
@@ -197,10 +210,123 @@ String dayWord(uint32_t day) {                                   // "today", "to
   if (day == dayKey(y, m, d)) return "tomorrow";
   return String((int)(day % 100)) + "/" + String((int)(day / 100 % 100));
 }
-bool remAdd(const String& raw, uint8_t h, uint8_t m, uint32_t day) {
+bool remAdd(const String& raw, uint8_t h, uint8_t m, uint32_t day, bool ring = false) {
   String t = cleanText(raw, 60);
   if (!t.length() || remN >= MAX_REM) return false;
-  rems[remN].h = h; rems[remN].m = m; rems[remN].day = day; rems[remN].text = t; remN++;
+  rems[remN].h = h; rems[remN].m = m; rems[remN].day = day; rems[remN].ring = ring; rems[remN].text = t; remN++;
   return true;
 }
 void remDel(int i) { if (i < 0 || i >= remN) return; for (int k = i; k < remN - 1; k++) rems[k] = rems[k + 1]; remN--; }
+
+String isoOf(uint32_t day) { return String((int)(day / 10000)) + "-" + pad2(day / 100 % 100) + "-" + pad2(day % 100); }
+// "6:00 pm", "tomorrow 6:00 pm", "every day 7:00 am"; short leaves out "today"
+String todoWhen(const Todo& t, bool shortly) {
+  if (!t.day) return "";
+  String w = dayWord(t.day);
+  if (shortly && w == "every day") w = "daily";
+  if (shortly && w == "tomorrow") w = "tmrw";
+  return ((shortly && w == "today") || !w.length() ? String("") : w + " ") + clock12(t.h, t.m);
+}
+bool takeAlarm(String& w) {                                      // "alarm 2026-12-24 07:00": it should ring until you tap
+  w.toLowerCase();
+  int i = w.indexOf("alarm");
+  if (i < 0) return false;
+  w = w.substring(0, i) + w.substring(i + 5);
+  w.trim();
+  return true;
+}
+// give a to-do a time ("" takes it away). False when the time makes no sense.
+bool todoTime(int i, const String& when, bool ring) {
+  if (i < 0 || i >= todoN) return false;
+  String w = when; w.replace("T", " "); w.trim();
+  if (takeAlarm(w)) ring = true;
+  if (!w.length()) { todos[i].day = 0; todos[i].ring = 0; return true; }
+  uint8_t h, m; uint32_t day;
+  if (!parseWhen(w, h, m, day) || !day) return false;
+  todos[i].h = h; todos[i].m = m; todos[i].day = day; todos[i].ring = ring ? 1 : 0;
+  return true;
+}
+// Your list, read out by the cube itself, so it is always right. `rem` adds the reminders and alarms.
+String listLine(bool rem) {
+  int open = 0, done = 0, said = 0;
+  for (int i = 0; i < todoN; i++) todos[i].done ? done++ : open++;
+  String s, l;
+  for (int i = 0; i < todoN; i++) if (!todos[i].done) {
+    String t = todos[i].text + (todos[i].day && !(todos[i].ring & 2) ? ", " + todoWhen(todos[i], false) : String(""));
+    if (l.length() + t.length() > (rem && remN ? 85 : 125)) continue;
+    l += (said ? "... " : "") + t; said++;
+  }
+  if (!open) s = done ? "[excited] All done! Nothing left on your list." : "[cheerful] Your list is empty. Nothing to do... yay!";
+  else s = "[cheerful] You have " + String(open) + (open == 1 ? " thing" : " things") + " to do. " + l + (open > said ? "... and " + String(open - said) + " more." : ".");
+  if (rem && remN) {
+    String r; int n = 0;
+    for (int i = 0; i < remN; i++) { String t = rems[i].text + ", " + (rems[i].day ? dayWord(rems[i].day) + " " : String("")) + "at " + clock12(rems[i].h, rems[i].m); if (s.length() + r.length() + t.length() > 165) continue; r += (n ? "... " : "") + t; n++; }
+    if (n) s += String(remN == 1 ? " And a reminder: " : " And reminders: ") + r + (remN > n ? "... and " + String(remN - n) + " more." : ".");
+  }
+  return s;
+}
+
+// ---------------------------------------------------------------- the evening study check-in
+// Once an evening Mochi asks how studying is going, listens, and keeps a small log. A night counts until 7 in the morning.
+struct Night { uint32_t day; bool yes; String what; };
+const int MAX_NIGHTS = 30;
+Night nights[MAX_NIGHTS];
+int nightN = 0;
+bool studyOn = false;
+uint8_t studyH = 22, studyM = 0;
+uint32_t studyAsked = 0;                     // the night Mochi last asked
+uint32_t studyNext = 0;                      // ask again at this moment (minutes since 1970), 0 = no
+int studyTries = 0;
+long minuteNow(const Clock& c) { return daysFromCivil(c.y, c.mo, c.d) * 1440L + c.h * 60 + c.mi; }
+uint32_t nightKey(const Clock& c, int back = 0) {
+  int y, m, d; civilFromDays(daysFromCivil(c.y, c.mo, c.d) - (c.h < 7 ? 1 : 0) - back, y, m, d);
+  return dayKey(y, m, d);
+}
+int nightFind(uint32_t day) { for (int i = 0; i < nightN; i++) if (nights[i].day == day) return i; return -1; }
+int studyStreak(const Clock& c) {            // nights in a row, up to last night, plus tonight if it's done
+  int t = nightFind(nightKey(c)), n = t >= 0 && nights[t].yes ? 1 : 0;
+  for (int back = 1; back <= MAX_NIGHTS; back++) { int i = nightFind(nightKey(c, back)); if (i < 0 || !nights[i].yes) break; n++; }
+  return n;
+}
+void studySave() {
+  prefs.putBool("stOn", studyOn); prefs.putUChar("stH", studyH); prefs.putUChar("stM", studyM);
+  String s;
+  for (int i = 0; i < nightN; i++) s += String((unsigned long)nights[i].day) + "|" + (nights[i].yes ? "1" : "0") + "|" + nights[i].what + "\n";
+  prefs.putString("study", s);
+}
+void studyLoad() {
+  studyOn = prefs.getBool("stOn", false); studyH = prefs.getUChar("stH", 22) % 24; studyM = prefs.getUChar("stM", 0) % 60;
+  String s = prefs.getString("study", "");
+  nightN = 0;
+  for (int a = 0, b; a < (int)s.length() && nightN < MAX_NIGHTS; a = b + 1) {
+    b = s.indexOf('\n', a); if (b < 0) b = s.length();
+    String l = s.substring(a, b);
+    int p = l.indexOf('|'); if (p < 1) continue;
+    int q = l.indexOf('|', p + 1); if (q < 0) continue;
+    nights[nightN].day = (uint32_t)l.substring(0, p).toInt(); nights[nightN].yes = l.substring(p + 1, q) == "1"; nights[nightN].what = l.substring(q + 1); nightN++;
+  }
+}
+void studyLog(const Clock& c, bool yes, const String& raw) {
+  String what = cleanText(raw, 40);
+  uint32_t day = nightKey(c);
+  int i = nightFind(day);
+  if (i < 0) {
+    if (nightN == MAX_NIGHTS) { for (int k = 1; k < nightN; k++) nights[k - 1] = nights[k]; nightN--; }
+    i = nightN++;
+    nights[i].what = "";
+  }
+  nights[i].day = day; nights[i].yes = yes;
+  if (what.length()) nights[i].what = what;
+  studyNext = 0; studyAsked = day;
+  studySave();
+  if (cardOk) {                              // the whole history, for keeps
+    WireLock l;
+    File f = SD.open("/mochi/study.csv", FILE_APPEND);
+    if (f) { String t = what; t.replace("\"", "'"); String r = String((unsigned long)day) + "," + (yes ? "yes" : "no") + ",\"" + t + "\"\n"; f.write((const uint8_t*)r.c_str(), r.length()); f.close(); }
+  }
+}
+String studyJson(const Clock& c) {
+  String j = String("{\"on\":") + (studyOn ? "1" : "0") + ",\"at\":\"" + pad2(studyH) + ":" + pad2(studyM) + "\",\"streak\":" + String(studyStreak(c)) + ",\"log\":[";
+  for (int i = nightN - 1, k = 0; i >= 0 && k < 7; i--, k++) j += String(k ? "," : "") + "{\"d\":\"" + String((int)(nights[i].day % 100)) + "/" + String((int)(nights[i].day / 100 % 100)) + "\",\"y\":" + (nights[i].yes ? "1" : "0") + ",\"t\":\"" + jsonEsc(nights[i].what) + "\"}";
+  return j + "]}";
+}

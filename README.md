@@ -55,15 +55,24 @@ Recognition uses Espressif's ESP-SR (WakeNet9 + MultiNet7 English) and runs enti
 
 | Say | Mochi |
 | --- | --- |
-| "add milk and eggs to my list", "tick off the milk", "what's on my list?" | to-do list |
+| "add milk and eggs to my list", "tick off the milk", "what's on my list?" | to-do list, read out by the cube itself |
+| "add gym to my list at 6 pm", "remind me about the gym at 7", "make it an alarm" | a to-do with a time: a reminder, or an alarm that rings until you tap |
 | "remind me at 5 to call mom", "every day at 9, vitamins", "in 20 minutes, check the oven" | reminders, shown and spoken; one that came while Mochi was off is told later |
-| "set a timer for 7 minutes", "wake me at 6:45" | timers of any length, the daily alarm |
+| "set a timer for 7 minutes", "wake me at 6:45 tomorrow", "alarm at 5 to leave for the airport", "wake me at 7 every day" | timers of any length, one-time and daily alarms |
 | "remember that my sister is called Mia", "forget that", "what do you know about me?" | notes about you |
 | "play Clair de Lune", "next", "stop the music" | your songs, by name |
+| "who won the match today?", "any news about ISRO?" | looks it up on the web and tells you |
+| "ask me about studying at 10 every evening", "I finished session 5", "I'm starting now" | a study check-in that keeps count |
 
 Chores get a quick answer in Mochi's own recorded voice (under a second after your words are understood) and don't use up a spoken reply. After a reply Mochi listens again, so you can just keep talking; say nothing, or "bye", and it stops. In the morning it says the weather and what's on your list. Both can be turned off in the phone app under Memory.
 
 **Your own songs**: put a microSD card (FAT32, up to 32 GB) in the cube. Then add `.mp3` files from your phone (phone app > Songs), from a direct link, or by copying them into the card's `songs` folder on a computer. Songs from Spotify, Apple Music or YouTube Music are locked and won't play. `extras/songs/` has three little music-box tunes to start with. Without a card the radio still works.
+
+**No making things up:** the AI never gets to say what is on your list (the cube reads it out), and when it answers a question about the world from memory, or says it looked something up when it didn't, Mochi throws that away and really looks.
+
+**Live questions** use the web search built into Groq's GPT-OSS models. If that isn't available or is used up for now, Mochi reads the headlines of Google News (no key needed) and answers from those. `NEWS_COUNTRY` in `mochi.ino` says whose news to look at first. An answer from the web can never make Mochi do anything, only say it.
+
+**Night study check-in** (off until you turn it on, in the phone app under Memory or by asking): once an evening Mochi asks how studying is going and listens. It asks once more half an hour later if there's no answer, then lets it go. Say you're about to start and it asks again in an hour. A night counts until 7 in the morning, and the whole log is kept on the card in `mochi/study.csv`.
 
 **What Mochi remembers** is plain text on the card (`mochi/memory.txt`, one thing per line), or inside the cube when there is no card. See, add and remove notes in the phone app under Memory. They are sent to Groq with your question when you chat. Mochi only notes things you ask it to.
 
@@ -138,7 +147,7 @@ Mochi has four voices. Compare them in `extras/mochi-voice-picker.html` (downloa
 
 1. While Mochi listens, the offline recognizer looks for a command and the same audio is kept in memory. A command runs at once. Otherwise Mochi waits until you stop talking.
 2. The recording goes to Groq's Whisper (`whisper-large-v3-turbo`) to become text.
-3. `openai/gpt-oss-20b` (or `gpt-oss-120b` when the first is used up for the day) writes one short spoken line as JSON: the line, a mood, changes to Mochi's needs and an optional action. The prompt carries Mochi's needs, the time, the weather and the last few lines, and asks for a feeling in brackets, fillers, stretched words, `...` pauses and `??`.
+3. `openai/gpt-oss-120b` (or `gpt-oss-20b` when the first is used up for the day) writes one short spoken line as JSON: the line, a mood, changes to Mochi's needs and an optional action. The prompt carries Mochi's needs, the time, the weather and the last few lines, and asks for a feeling in brackets, fillers, stretched words, `...` pauses and `??`.
    Things to do come back as a small list in the same JSON (`{"a": "todo_add", "what": "buy milk"}`), and the cube does them itself and says so if it can't.
 4. The line is tidied for the voice (feeling first, at most two `?` or `!`, under 200 characters) and spoken by Groq's Orpheus voice.
 5. The cube stretches the audio 1.3x longer without changing its pitch (WSOLA), then plays it 1.3x faster: the voice comes out smaller and higher, and every pause and stretch keeps its length. The mouth follows the loudness.
@@ -147,7 +156,7 @@ Keys: `groqKey()` and `geminiKey()` return the keys pasted on the setup page. Fo
 
 **Testing without speaking:** in the serial monitor type `say how was your day` and Mochi answers as if it had heard you. `net` shows the Wi-Fi signal and free memory. Groq's voice needs its terms accepted once at https://console.groq.com/playground?model=canopylabs/orpheus-v1-english (Mochi's screen says so if they are missing).
 
-Also `card`, `songs [name]`, `next`, `stop`, `get <link to an .mp3>`, `notes`, `note one | two`, `forget one`, `music`, `lists` and `brief`.
+Also `card`, `songs [name]`, `next`, `stop`, `get <link to an .mp3>`, `notes`, `note one | two`, `forget one`, `music`, `lists`, `brief`, `study now` and `look news` / `look web`.
 
 **Speed:** one secure connection is opened while you are still talking and kept for all three steps. That took a typed test from about 6 seconds to about 2 or 3 before Mochi speaks.
 

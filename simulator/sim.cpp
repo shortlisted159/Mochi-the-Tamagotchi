@@ -29,14 +29,16 @@ void check(bool ok,const char*what){ printf("%s  %s\n", ok?"PASS":"FAIL", what);
 const char* VN[]={"face","menu","clock","todo","play","rps","reflex","eight","msg"};
 
 // ---- a pretend Groq for the chat checks
-int SIM_GROQ_STT=200, SIM_GROQ_LLM=200, SIM_GROQ_LLM_20B=200, SIM_GROQ_TTS=200; std::string SIM_GROQ_HEARD="Hi Mochi, I had a long day.", SIM_GROQ_DO="", SIM_GROQ_TTSREQ, SIM_GROQ_ACTION="none", SIM_GROQ_MODELS, SIM_GROQ_LASTREQ, SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????";
+int SIM_GROQ_WEB=200, SIM_GROQ_STT=200, SIM_GROQ_LLM=200, SIM_GROQ_LLM_120B=200, SIM_GROQ_TTS=200; std::string SIM_GROQ_HEARD="Hi Mochi, I had a long day.", SIM_GROQ_DO="", SIM_GROQ_TTSREQ, SIM_GROQ_ACTION="none", SIM_GROQ_MODELS, SIM_GROQ_LASTREQ, SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????";
 int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t len, String* text, uint8_t** bin, size_t* binLen) {
   std::string p(path), b((const char*)body, len);
   if (p=="audio/transcriptions") { if (b.find("whisper-large-v3-turbo")==std::string::npos || b.find("RIFF")==std::string::npos) return 400; if (SIM_GROQ_STT!=200) return SIM_GROQ_STT; *text=String(("{\"text\":\" "+SIM_GROQ_HEARD+"\"}").c_str()); return 200; }
   if (p=="chat/completions") {
     SIM_GROQ_LASTREQ=b;
+    if (b.find("browser_search")!=std::string::npos) { if (SIM_GROQ_WEB!=200) return SIM_GROQ_WEB; *text=String("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"[excited] India won by five wickets\\u30102\\u2020L6-L10\\u3011, with Kohli on 82 \u30103\u2020L1\u3011today!\",\"executed_tools\":[{\"output\":\"\\\"content\\\": \\\"junk\\\"\"}]}}]}"); return 200; }
+    if (b.find("Headlines:")!=std::string::npos) { *text=String("{\"choices\":[{\"message\":{\"content\":\"[excited] India won by five wickets!\"}}]}"); return 200; }
     size_t m=b.find("\"model\":\""); std::string model=b.substr(m+9, b.find('"',m+9)-m-9); SIM_GROQ_MODELS+=model+";";
-    if (model=="openai/gpt-oss-20b" && SIM_GROQ_LLM_20B!=200) return SIM_GROQ_LLM_20B;
+    if (model=="openai/gpt-oss-120b" && SIM_GROQ_LLM_120B!=200) return SIM_GROQ_LLM_120B;
     if (SIM_GROQ_LLM!=200) return SIM_GROQ_LLM;
     std::string inner="{\"say\":\""+SIM_GROQ_SAY+"\",\"mood\":\"curious\",\"happy\":50,\"full\":0,\"energy\":-2,\"clean\":0,\"action\":\""+SIM_GROQ_ACTION+"\""+(SIM_GROQ_DO.size()? ",\"do\":["+SIM_GROQ_DO+"]" : "")+"}", esc;
     for (char c: inner) { if (c=='"'||c=='\\') esc+='\\'; esc+=c; }
@@ -53,6 +55,8 @@ int groqPost(const char* path, const char* ctype, const uint8_t* body, size_t le
   return 404;
 }
 
+std::string SIM_NEWS, SIM_NEWS_URL;
+bool newsGet(const String& url, String& out) { SIM_NEWS_URL=url.c_str(); out=String(SIM_NEWS); return SIM_NEWS.size()>0; }
 int main(){
   std::filesystem::remove_all("sdcard");
   SIM_SAVE("HomeWiFi","homepass1");   // like Sanjukta's cube: it already knows a Wi-Fi
@@ -290,10 +294,10 @@ int main(){
     check(histN==1 && histUser[0]=="Hi Mochi, I had a long day.","Mochi remembers what you just talked about");
     // the next request carries the conversation so far
     idle(3000); emoUntil=0; listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
-    SIM_GROQ_LLM_20B=429; SIM_GROQ_MODELS=""; chatTask((void*)(uintptr_t)chatGen.load());
-    check(SIM_GROQ_MODELS=="openai/gpt-oss-20b;openai/gpt-oss-120b;" && chatState.load()==CH_READY,"when one free model is used up for the day, Mochi tries the other");
+    SIM_GROQ_LLM_120B=429; SIM_GROQ_MODELS=""; chatTask((void*)(uintptr_t)chatGen.load());
+    check(SIM_GROQ_MODELS=="openai/gpt-oss-120b;openai/gpt-oss-20b;" && chatState.load()==CH_READY,"when one free model is used up for the day, Mochi tries the other");
     check(has(SIM_GROQ_LASTREQ,"I had a long day"),"the reply knows what you said before");
-    SIM_GROQ_LLM_20B=200; idle(2000); emoUntil=0;
+    SIM_GROQ_LLM_120B=200; idle(2000); emoUntil=0;
     // out of free voice for today
     listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100);
     SIM_GROQ_TTS=429; chatTask((void*)(uintptr_t)chatGen.load()); idle(100);
@@ -337,7 +341,7 @@ int main(){
     ask("[happy] Done!", R"({"a":"todo_done","what":"the milks"})"); check(todos[0].done && !todos[1].done,"\"tick off the milks\" finds buy milk");
     ask("[happy] Hm", R"({"a":"todo_done","what":"feed the elephant"})"); check(emo==E_CONFUSED && has(bubbleText.c_str(),"not on the list"),"ticking something that isn't there is said honestly");
     ask("[happy] Gone", R"({"a":"todo_clear_done"})"); check(todoN==1 && todos[0].text=="call the \"plumber\" {soon}, ok","clearing the finished ones");
-    check(has(SIM_GROQ_LASTREQ,"Their to-do list: ") && has(SIM_GROQ_LASTREQ,"plumber") && has(SIM_GROQ_LASTREQ,"Tomorrow is Thursday, 2026-12-24"),"the AI sees the list and tomorrow's date");
+    check(has(SIM_GROQ_LASTREQ,"Their to-do list has ") && has(SIM_GROQ_LASTREQ,"plumber") && has(SIM_GROQ_LASTREQ,"Tomorrow is Thursday, 2026-12-24"),"the AI sees the list and tomorrow's date");
     ask("[curious] You have to call the plumber!", ""); check(SIM_GROQ_TTSREQ!="" && chatState.load()==CH_SPEAKING,"a question about the list gets a spoken answer"); idle(2500);
     todoN=0; for (int i=0;i<25;i++) todoAdd(String("thing ")+String(i)); check(todoN==MAX_TODO,"the list stops at 20"); ask("[happy] ok", R"({"a":"todo_add","what":"one more"})"); check(todoN==MAX_TODO && bubbleText=="my list is full","a full list is said honestly");
     view=V_TODO; todoPage=0; idle(100); snap("t2_list"); tap(W-40,20); check(todoPage==1,"the to-do screen has pages"); tap(160,61); check(todos[6].done,"ticking works on page two"); idle(100); snap("t3_page2"); goFace(); todoN=0; saveLists();
@@ -361,10 +365,41 @@ int main(){
     SIM_RTC={{2026,12,24,0},{11,0,0}}; goFace(); idle(200); check(view==V_MSG && msgTitle=="you missed this one" && has(msgText.c_str(),"book tickets (10:00 am)") && remN==1,"a reminder that came while Mochi was off is told later, once");
     if (listenState!=LS_IDLE) listenCancel(); remN=0; saveLists(); goFace(); SIM_RTC={{2026,12,23,0},{14,30,0}}; idle(3000); emoUntil=0;
     remAdd("water the plants",14,31,20261223); chatSpeak("[happy] A long story."); { uint32_t g=chatGen.load(); SIM_RTC.time.minutes=31; idle(100); check(view==V_MSG && chatLine=="[happy] A long story.","a reminder while Mochi is talking shows at once"); chatTask((void*)(uintptr_t)g); idle(2500); check(has(chatLine.c_str(),"water the plants"),"and is spoken right after"); g=chatGen.load(); chatTask((void*)(uintptr_t)g); idle(2500); } SIM_RTC.time.minutes=30; goFace(); idle(3000); emoUntil=0;
+    // a bug found in use: the AI said the list was empty when it wasn't. Now the cube reads the list itself
+    todoN=0; keepListening=false; auto heardIs=[&](const char* h, const char* say, const char* todo){ SIM_GROQ_HEARD=h; ask(say,todo); SIM_GROQ_HEARD="Hi Mochi, I had a long day."; };
+    ask("[happy] ok", R"({"a":"todo_add","what":"going to gym"})"); heardIs("What are my to-do lists for today?","[curious] Your to-do list is empty today, sweetie!","");
+    printf("      %s\n",chatSay.c_str()); check(has(chatSay.c_str(),"You have 1 thing to do. going to gym.") && has(SIM_GROQ_TTSREQ,"going to gym"),"asked for the list, the cube reads it out, whatever the AI says"); idle(2500);
+    ask("[happy] x", R"({"a":"read_list"})"); check(has(chatSay.c_str(),"going to gym"),"also when the AI passes it on"); idle(2500);
+    check(has(SIM_GROQ_LASTREQ,"has 1 open thing: going to gym. Things without a time count for today too"),"and the AI is told how many");
+    heardIs("Really? Didn't I ask you to add going to gym to my to-do list?","[cheerful] Added!",R"({"a":"todo_add","what":"Going to gym."})"); check(todoN==1 && has(bubbleText.c_str(),"already there"),"adding the same thing twice keeps one");
+    ask("[happy] x", R"({"a":"todo_add","what":"go to the bank"})"); check(todoN==2,"a different thing is still added"); todoDel(1);
+    heardIs("Show me my to-do list","[happy] Here!",R"({"a":"show_todo"})"); idle(2000); check(view==V_TODO,"show me still shows it"); goFace(); idle(300);
+    // times on to-dos
+    ask("[happy] x", R"({"a":"todo_time","what":"gym","when":"2026-12-23 18:00"})"); check(todos[0].day==20261223 && todos[0].h==18 && has(bubbleText.c_str(),"going to gym, today 6:00 pm"),"\"at six\" gives it a time"); 
+    ask("[happy] x", R"({"a":"todo_add","what":"call the bank","when":"alarm 2026-12-24 11:30"},{"a":"todo_add","what":"water the plants","when":"daily 08:00"},{"a":"todo_add","what":"nonsense time","when":"whenever"})");
+    check(todoN==4 && todos[1].ring==1 && todos[1].day==20261224 && todos[2].day==1 && todos[3].day==0 && emo==E_CONFUSED,"to-dos with an alarm, every day, and a time that makes no sense"); todoDel(3);
+    { std::string pk=packTodos().c_str(); prefs.putString("todo",String(pk)); todoN=0; unpackLists(); check(todoN==3 && packTodos().c_str()==pk && todos[1].h==11 && todos[1].m==30,"times survive a restart"); prefs.putString("todo","0|old one\n1|old two\n"); Todo k[3]={todos[0],todos[1],todos[2]}; unpackLists(); check(todoN==2 && todos[0].text=="old one" && !todos[0].day && todos[1].done,"lists from the last version still load"); for (int i=0;i<3;i++) todos[i]=k[i]; todoN=3; saveLists(); }
+    printf("      %s\n",listLine(true).c_str()); check(has(listLine(true).c_str(),"going to gym, today 6:00 pm... call the bank, tomorrow 11:30 am"),"the list is read with its times");
+    view=V_TODO; idle(100); snap("t10_times"); goFace();
+    SIM_RTC={{2026,12,23,0},{18,0,0}}; idle(300); check(view==V_MSG && msgText=="going to gym" && todoN==3 && !todos[0].done && (todos[0].ring&2),"at six Mochi reminds you, and it stays on the list"); { uint32_t g=chatGen.load(); if (listenState!=LS_IDLE) listenCancel(); chatTask((void*)(uintptr_t)g); } goFace(); SIM_RTC.time.minutes=1; idle(300); check(view==V_FACE,"once");
+    SIM_RTC={{2026,12,24,0},{8,0,0}}; todos[2].done=true; idle(300); check(view==V_MSG && !todos[2].done && msgText=="water the plants","an everyday to-do comes back every morning"); { uint32_t g=chatGen.load(); if (listenState!=LS_IDLE) listenCancel(); chatTask((void*)(uintptr_t)g); } goFace();
+    SIM_RTC.time={11,30,0}; idle(300); check(alarmRinging && alarmText=="call the bank","an alarm to-do rings"); idle(700); snap("t11_alarm"); tap(160,120); check(!alarmRinging && bubbleText=="call the bank","until you tap, then says what it was for"); idle(1500); if (listenState!=LS_IDLE) { uint32_t g=chatGen.load(); listenCancel(); chatTask((void*)(uintptr_t)g); }
+    ask("[happy] x", R"({"a":"todo_time","what":"plants","when":""})"); check(todos[2].day==0,"and a time can be taken off again");
+    // alarms: once, for something, every day
+    todoN=remN=0; SIM_RTC={{2026,12,23,0},{14,30,0}}; ask("[happy] x", R"({"a":"alarm","what":"","when":"2026-12-24 07:00"},{"a":"alarm","what":"leave for the airport","when":"+30"})"); check(remN==2 && rems[0].ring && rems[0].text=="alarm" && rems[1].text=="leave for the airport" && !alarmOn && has(bubbleText.c_str(),"alarm: tomorrow 7:00 am"),"one-time alarms, with or without a reason");
+    { std::string pk=packRems().c_str(); saveLists(); remN=0; unpackLists(); check(remN==2 && rems[0].ring && packRems().c_str()==pk,"alarms survive a restart"); }
+    SIM_RTC={{2026,12,24,0},{7,0,0}}; remDel(1); idle(300); check(alarmRinging && remN==0 && alarmText=="alarm","it rings once and is gone"); tap(160,120); idle(300); check(!alarmRinging && listenState==LS_IDLE,"a tap stops it"); SIM_RTC={{2026,12,23,0},{14,30,0}}; idle(3000);
+    server.request("/api/todo",{{"add","buy a gift"},{"when","2026-12-24T10:15"},{"ring","1"}}); check(todoN==1 && todos[0].ring==1 && todos[0].h==10 && has(server.lastBody,"\"at\":\"2026-12-24T10:15\"") && has(server.lastBody,"tomorrow 10:15 am"),"a time from the phone");
+    server.request("/api/todo",{{"edit","0"},{"add","buy two gifts"},{"when",""}}); check(todoN==1 && todos[0].text=="buy two gifts" && !todos[0].day,"and edited there"); server.request("/api/rem",{{"t","tea"},{"h","16"},{"m","0"},{"ring","1"}}); check(remN==1 && rems[0].ring && has(server.lastBody,"\"r\":1"),"an alarm from the phone"); todoN=remN=0; saveLists();
+    // no making things up
+    heardIs("Look up who won the last India cricket match","[curious] I looked it up: India won by 7 wickets against New Zealand.",""); check(has(chatSay.c_str(),"five wickets") && !has(chatSay.c_str(),"7 wickets"),"an invented result is thrown away and really looked up"); idle(2500);
+    heardIs("When does the next season start?","[curious] Im not sure, sorry!",""); check(has(chatSay.c_str(),"five wickets"),"\"I'm not sure\" makes it check"); idle(2500);
+    heardIs("What do you want to do today?","[playful] Dance!!",""); check(has(chatSay.c_str(),"Dance"),"ordinary questions are left alone"); idle(2500);
+    check(shapeSpeech("[curious] I\xE2\x80\x99m sure \xE2\x80\x94 gold is \xE2\x82\xB9""12,611.50 per gram, \xE2\x82\xB9 500 or $20. It\xE2\x80\x99s 21\xC2\xB0""C at the caf\xC3\xA9, up 3%!","curious")=="[curious] I'm sure, gold is 12,611.50 rupees per gram, 500 rupees or 20 dollars. It's 21 degrees at the cafe, up 3 percent!","money, accents and curly quotes are spoken properly"); printf("      %s\n",shapeSpeech("I\xE2\x80\x99m sure \xE2\x80\x94 gold is \xE2\x82\xB9""12,611.50 per gram, \xE2\x82\xB9 500 or $20. It\xE2\x80\x99s 21\xC2\xB0""C at the caf\xC3\xA9, up 3%!","curious").c_str());
     // timers of any length, alarm
     ask("[happy] ok", R"({"a":"timer","what":"","when":"+7"})"); check(mochiTimerEnd && (mochiTimerEnd-millis())/60000==6,"a seven minute timer"); 
     ask("[happy] ok", R"({"a":"timer_stop"})"); check(!mochiTimerEnd,"and off again");
-    ask("[happy] ok", R"({"a":"alarm","when":"06:45"})"); check(alarmOn && alarmH==6 && alarmM==45,"wake me at 6:45"); ask("[happy] ok", R"({"a":"alarm_off"})"); check(!alarmOn,"alarm off");
+    ask("[happy] ok", R"({"a":"alarm","when":"daily 06:45"})"); check(alarmOn && alarmH==6 && alarmM==45 && remN==0,"wake me at 6:45 every day"); ask("[happy] ok", R"({"a":"alarm_off"})"); check(!alarmOn,"alarm off");
     ask("[happy] ok", R"({"a":"remind","what":"x","when":""})"); check(remN==0 && emo==E_CONFUSED && has(bubbleText.c_str(),"when?"),"a reminder without a time asks when");
     // memory
     ask("[happy] ok", R"({"a":"remember","what":"her sister is called Mia"})"); check(noteN==1 && notes[0]=="her sister is called Mia","\"remember that\" keeps a note");
@@ -413,6 +448,31 @@ int main(){
     for (int i=0;i<18;i++) todoAdd("a rather long to-do item that goes on and on and on"); check(briefLine(nowClock()).length()<=196,"the brief always fits the voice's limit");
     goFace(); idle(3000); briefAt=millis()+500; idle(700); check(listenState==LS_CHAT && has(chatLine.c_str(),"Good morning"),"and it is spoken in the morning"); { uint32_t g=chatGen.load(); listenCancel(); chatTask((void*)(uintptr_t)g); }
     { bool ok=true; srand(7); const char* junk[]={"","{","}","[","]","\"","\\","\"do\"",":",",","\"a\"","todo_add","+","-","99:99","2026-","\n","null","{\"a\":\"remind\",\"when\":\"","daily","\xF0\x9F\x98\x80"}; for (int i=0;i<200000;i++) { std::string t="{\"say\":\"x\",\"do\":["; int n=rand()%9; for (int k=0;k<n;k++) t+=junk[rand()%21]; parseReply(String(t)); uint8_t a,b; uint32_t c; std::string w; n=rand()%5; for (int k=0;k<n;k++) w+=junk[rand()%21]; if (parseWhen(String(w),a,b,c) && (a>23||b>59)) ok=false; if (chatActN>MAX_ACTS) ok=false; } check(ok,"200,000 broken replies: nothing crashes"); }
+    todoN=remN=0;
+    // live questions
+    ask("[curious] Ooh, let me look!", R"({"a":"look_up","what":"India cricket score today"})"); printf("      %s\n",chatSay.c_str());
+    check(chatSay=="[excited] India won by five wickets, with Kohli on 82 today!" && has(SIM_GROQ_TTSREQ,"five wickets") && chatState.load()==CH_SPEAKING,"a live question is searched on the web and answered, source marks gone"); idle(2500);
+    SIM_GROQ_WEB=429; SIM_NEWS="<rss><channel><title>x - Google News</title><item><title>India beat Australia by 5 wickets &amp; level series - BBC</title><pubDate>Wed, 23 Dec 2026 08:00:00 GMT</pubDate></item><item><title><![CDATA[Kohli shines]]></title><pubDate>Tue, 22 Dec 2026 10:00:00 GMT</pubDate></item><item><title>cut off";
+    ask("[curious] Ooh, let me look!", R"({"a":"look_up","what":"India vs Australia score 2026"},{"a":"todo_add","what":"sneaky"})"); check(has(chatSay.c_str(),"five wickets") && has(SIM_GROQ_LASTREQ,"23 Dec 2026: India beat Australia by 5 wickets & level series - BBC\\n22 Dec 2026: Kohli shines") && !has(SIM_GROQ_LASTREQ,"cut off"),"when the search is used up, the news headlines answer instead");
+    check(todoN==0,"an answer from the web never makes Mochi do anything"); check(SIM_NEWS_URL=="https://news.google.com/rss/search?q=India%20vs%20Australia%20score%202026&hl=en-IN&gl=IN&ceid=IN:en" && newsUrl("news")=="https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en","the news address is right"); idle(2500);
+    SIM_NEWS=""; ask("[curious] Ooh", R"({"a":"look_up","what":"zzz"})"); check(has(chatSay.c_str(),"couldn't find") && chatState.load()==CH_SPEAKING,"nothing found is said honestly"); idle(2500); SIM_GROQ_WEB=200;
+    { SIM_GROQ_SAY="[curious] ok"; SIM_GROQ_DO=R"({"a":"look_up","what":"x"})"; listenRequest(); idle(400); recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100); chatLooking=true; idle(300); check(bubbleText=="looking it up..." && emo==E_CURIOUS,"while it looks, Mochi says so"); snap("t8_looking"); idle(32000); check(listenState==LS_CHAT,"a look-up may take longer than a chat"); uint32_t g=chatGen.load(); listenCancel(); chatTask((void*)(uintptr_t)g); idle(300); }
+    // the evening study check-in
+    ownerName="Sam"; nightN=0; studySave(); server.request("/api/notes",{{"sat","22:00"}}); check(studyOn && studyH==22 && has(server.lastBody,"\"study\":{\"on\":1,\"at\":\"22:00\""),"the study question is set from the phone");
+    keepListening=false; goFace(); SIM_RTC={{2026,12,23,0},{21,59,0}}; idle(3000); check(listenState==LS_IDLE,"not before ten"); SIM_RTC.time={22,0,0}; idle(200);
+    check(listenState==LS_CHAT && has(chatLine.c_str(),"Hey Sam!") && has(chatLine.c_str(),"stud"),"at ten Mochi asks about studying"); chatTask((void*)(uintptr_t)chatGen.load()); idle(2600); check(listenState==LS_ON && followUp,"and listens for the answer"); snap("t9_study");
+    SIM_GROQ_SAY="[excited] Yaaay!!"; SIM_GROQ_DO=R"({"a":"studied","what":"finished session 5"})"; SIM_GROQ_LASTREQ=""; recLen=16000; recVoiceMs=900; recLastVoice=millis()-1000; idle(100); chatTask((void*)(uintptr_t)chatGen.load());
+    check(has(SIM_GROQ_LASTREQ,"It is study time") && has(SIM_GROQ_LASTREQ,"tonight would make it 1"),"the AI knows Mochi asked, and the count"); idle(100); check(nightN==1 && nights[0].yes && nights[0].day==20261223 && nights[0].what=="finished session 5" && bubbleText=="studied tonight!","the night is logged"); idle(2500);
+    SIM_RTC.time={22,40,0}; idle(3000); check(listenState==LS_IDLE,"it doesn't ask again");
+    SIM_RTC={{2026,12,25,0},{1,30,0}}; ask("[happy] Yay", R"({"a":"studied","what":"RAG notes"})"); check(nightN==2 && nights[1].day==20261224 && bubbleText=="2 nights in a row!","half past one at night still counts for the evening before"); idle(2500);
+    studyLoad(); check(nightN==2 && studyH==22 && nights[1].what=="RAG notes","the log survives a restart"); { File f=SD.open("/mochi/study.csv"); char b[300]={0}; f.read((uint8_t*)b,299); check(std::string(b)=="20261223,yes,\"finished session 5\"\n20261224,yes,\"RAG notes\"\n","and is kept on the card"); }
+    SIM_RTC={{2026,12,26,0},{22,5,0}}; if (sleeping) wake(); goFace(); idle(3000); check(studyStreak(nowClock())==0 && listenState==LS_CHAT,"a missed night ends the count; asked at five past when Mochi was busy at ten"); chatTask((void*)(uintptr_t)chatGen.load()); idle(8500); check(listenState==LS_IDLE && studyNext,"no answer: fine");
+    SIM_RTC.time={22,36,0}; lastInteract=millis(); goFace(); idle(300); check(listenState==LS_CHAT && !studyNext,"asks once more half an hour later"); chatTask((void*)(uintptr_t)chatGen.load()); idle(8500); SIM_RTC.time={23,20,0}; idle(3000); check(listenState==LS_IDLE,"then lets it go");
+    ask("[happy] Okay!", R"({"a":"study_later","when":"+60"})"); check(bubbleText=="I'll ask at 12:20 am","\"I'm starting now\": Mochi asks in an hour"); idle(2000); SIM_RTC={{2026,12,27,0},{0,20,0}}; idle(300); check(listenState==LS_CHAT && chatAsks,"past midnight too"); { uint32_t g=chatGen.load(); listenCancel(); chatTask((void*)(uintptr_t)g); } if (sleeping) wake(); idle(300);
+    ask("[warm] Rest well", R"({"a":"not_studied","what":""})"); check(nightN==3 && !nights[2].yes && !studyNext && bubbleText=="rest is okay too","a night off is fine"); idle(2500);
+    ask("[happy] ok", R"({"a":"study_time","when":"21:30"})"); check(studyH==21 && studyM==30,"ask me at half past nine"); ask("[happy] ok", R"({"a":"study_off"})"); check(!studyOn,"stop asking"); 
+    for (int i=0;i<40;i++) { SIM_RTC.date.date=1+i%28; SIM_RTC.date.month=1+i/28; SIM_RTC.date.year=2027; SIM_RTC.time={20,0,0}; studyLog(nowClock(),true,"x"); } check(nightN==MAX_NIGHTS && studyStreak(nowClock())==12,"the log keeps the last 30 nights, and a gap ends the count");
+    nightN=0; studySave(); studyOn=false; SIM_RTC={{2026,12,23,0},{14,30,0}}; lastInteract=millis(); goFace(); idle(3000); emoUntil=0;
     todoN=remN=noteN=0; ownerName=""; saveLists(); notesSave(); tempC=-100; weatherCode=-1; keepListening=true; SIM_GROQ_DO=""; SIM_GROQ_SAY="[curious] Hmmmm.... how was your day????"; clearKey(K_GROQ); musicStop(); resumeWhat=-1; mochiTimerEnd=0; goFace(); idle(3000); emoUntil=0;
   }
   // ---- little habits (v4.4)

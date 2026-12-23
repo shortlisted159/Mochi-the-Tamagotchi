@@ -49,6 +49,7 @@ const char* WIFI_PASS   = "";           // your Wi-Fi password, inside the quote
 const char* TIMEZONE    = "IST-5:30";   // India time
 const float WEATHER_LAT = 12.97f;       // Bengaluru; change for another city
 const float WEATHER_LON = 77.59f;
+const char* NEWS_COUNTRY = "IN";        // whose news to look at first (IN India, US, GB, ...)
 const float S           = 1.35f;        // face size (1.0 small, 1.5 big)
 // AI chat (needs Wi-Fi and a Groq key, pasted on the setup page)
 const char* OWNER_NAME  = "";           // your name, so Mochi can use it when it chats (optional)
@@ -80,7 +81,7 @@ const char* const STATIONS[][2] = {
 #endif
 const int NSTATIONS = sizeof(STATIONS) / sizeof(STATIONS[0]);
 
-const char* MOCHI_VERSION = "v5.0.2";
+const char* MOCHI_VERSION = "v5.2";
 const uint32_t LONELY_MS = 7200000;    // how long Mochi waits alone before calling out (2 hours); 0xFFFFFFFF = never
 const bool DEBUG_INFO = false;         // true shows version, speed and touch in the corner
 
@@ -100,9 +101,9 @@ struct Spring { float x, v; };
 enum SleepWhy { SW_NONE, SW_DARK, SW_NAP, SW_NIGHT };
 enum View { V_FACE, V_MENU, V_CLOCK, V_TODO, V_PLAY, V_RPS, V_REFLEX, V_EIGHT, V_MSG, V_PHONE };
 struct Shape { float wm, hm, rm; };
-struct Todo { String text; bool done; };
+struct Todo { String text; bool done; uint8_t h, m, ring; uint32_t day; };   // day: 0 no time, 1 every day, or 20261224. ring: 0 a reminder, 1 rings like an alarm, +2 once you have been told
 struct Bday { String name; uint8_t m, d; };
-struct Reminder { uint8_t h, m; String text; uint32_t day; };   // day: 0 the next time that hour comes, 1 every day, or a date like 20261224
+struct Reminder { uint8_t h, m; String text; uint32_t day; bool ring; };   // day: 0 the next time that hour comes, 1 every day, or a date like 20261224
 struct Clock { int y, mo, d, h, mi, s; bool ok; };
 
 // functions with default values are declared here once
@@ -308,7 +309,7 @@ void say(const String& t, uint32_t ms) { bubbleText = t; bubbleUntil = millis() 
 String cleanText(String s, int maxLen) {
   s.replace("|", " "); s.replace("\n", " "); s.replace("\r", " ");
   s.trim();
-  if ((int)s.length() > maxLen) s = s.substring(0, maxLen);
+  if ((int)s.length() > maxLen) { int k = maxLen; while (k > 0 && ((uint8_t)s[k] & 0xC0) == 0x80) k--; s = s.substring(0, k); }   // never half a letter
   return s;
 }
 String pad2(int v) { return v < 10 ? "0" + String(v) : String(v); }
@@ -529,9 +530,18 @@ void setEmo(Emo e, uint32_t ms) {
 void goFace() { view = V_FACE; interact(); }
 
 // ---------------------------------------------------------------- save / load
-String packTodos() { String s; for (int i = 0; i < todoN; i++) s += String(todos[i].done ? "1" : "0") + "|" + todos[i].text + "\n"; return s; }
+String packTodos() {
+  String s;
+  for (int i = 0; i < todoN; i++) {
+    Todo& t = todos[i];
+    s += String(t.done ? "1" : "0") + "|" + t.text;
+    if (t.day) s += "|" + String((unsigned long)t.day) + "|" + String(t.h * 60 + t.m) + "|" + String(t.ring);
+    s += "\n";
+  }
+  return s;
+}
 String packBdays() { String s; for (int i = 0; i < bdayN; i++) s += bdays[i].name + "|" + String(bdays[i].m) + "|" + String(bdays[i].d) + "\n"; return s; }
-String packRems()  { String s; for (int i = 0; i < remN; i++) s += String(rems[i].h) + "|" + String(rems[i].m) + "|" + rems[i].text + (rems[i].day ? "|" + String((unsigned long)rems[i].day) : String("")) + "\n"; return s; }
+String packRems()  { String s; for (int i = 0; i < remN; i++) s += String(rems[i].h) + "|" + String(rems[i].m) + "|" + rems[i].text + (rems[i].day ? "|" + String((unsigned long)rems[i].day) + (rems[i].ring ? "|1" : "") : String("")) + "\n"; return s; }
 
 void unpackLists() {
   String s = prefs.getString("todo", "");
@@ -542,7 +552,11 @@ void unpackLists() {
     String line = s.substring(start, nl); start = nl + 1;
     int bar = line.indexOf('|'); if (bar < 0) continue;
     todos[todoN].done = line.substring(0, bar) == "1";
-    todos[todoN].text = line.substring(bar + 1);
+    int b2 = line.indexOf('|', bar + 1), b3 = b2 < 0 ? -1 : line.indexOf('|', b2 + 1), b4 = b3 < 0 ? -1 : line.indexOf('|', b3 + 1);
+    Todo& t = todos[todoN];
+    t.text = b2 < 0 ? line.substring(bar + 1) : line.substring(bar + 1, b2);
+    t.day = 0; t.h = t.m = t.ring = 0;
+    if (b4 > 0) { int at = line.substring(b3 + 1, b4).toInt(); t.day = (uint32_t)line.substring(b2 + 1, b3).toInt(); t.h = at / 60 % 24; t.m = at % 60; t.ring = line.substring(b4 + 1).toInt() & 3; }
     todoN++;
   }
   s = prefs.getString("bday", "");
@@ -567,6 +581,7 @@ void unpackLists() {
     int b3 = line.indexOf('|', b2 + 1);
     rems[remN].text = b3 < 0 ? line.substring(b2 + 1) : line.substring(b2 + 1, b3);
     rems[remN].day = b3 < 0 ? 0 : (uint32_t)line.substring(b3 + 1).toInt();
+    rems[remN].ring = b3 > 0 && line.indexOf('|', b3 + 1) > 0;
     remN++;
   }
 }
@@ -690,8 +705,12 @@ void timerDone() {
     showMessage("timer", "Time's up!", false, S_ALARM, 5, SND_TIMEUP);
   }
 }
-void startAlarm() {
+String alarmText;                                      // what the alarm is for ("" = the daily wake-up alarm)
+void speakSoon(const String& line);
+void startAlarm(const String& what = "") {
+  listenCancel();                                        // the speaker is needed now
   musicStop();
+  alarmText = what;
   alarmRinging = true; alarmStart = millis(); alarmNextRing = 0;
   if (sleeping) { sleeping = false; sleepWhy = SW_NONE; }
   view = V_FACE;
@@ -700,6 +719,13 @@ void stopAlarm() {
   alarmRinging = false;
   M5.Speaker.setVolume(volume);
   setEmo(E_HAPPY, 2000);
+  if (alarmText.length()) {                              // an alarm you set for something
+    String t = alarmText; alarmText = "";
+    say(t, 6000);
+    if (t != "alarm") speakSoon("[excited] It's time! " + t + "!");
+    interact();
+    return;
+  }
   mornDay = nowClock().d; say("good morning!", 2500);
   if (nowClock().h < 12) briefAt = millis() + 2500;
   interact();
@@ -736,29 +762,44 @@ void remDel(int i);
 uint32_t dayKey(int y, int m, int d);
 String clock12(int h, int m);
 extern String ownerName;
-void remindersDue(const Clock& c) {
-  String now = "", late = "";
+int dueNow(uint32_t day, int at, const Clock& c) {      // 1 now, -1 the time has gone by, 0 not yet
   uint32_t today = dayKey(c.y, c.mo, c.d);
+  int now = c.h * 60 + c.mi;
+  if (at == now && (day <= 1 || day == today)) return 1;
+  return day > 1 && (day < today || (day == today && at < now)) ? -1 : 0;
+}
+void remindersDue(const Clock& c) {
+  String now = "", late = "", ring = "";
+  bool changed = false;
+  auto add = [](String& s, const String& t) { s += (s.length() ? ", and " : "") + t; };
   for (int i = 0; i < remN;) {
-    Reminder& r = rems[i];
-    bool time = r.h == c.h && r.m == c.mi;
-    bool due = time && (r.day <= 1 || r.day == today);
-    bool missed = r.day > 1 && (r.day < today || (r.day == today && r.h * 60 + r.m < c.h * 60 + c.mi));   // Mochi was off or busy then
-    if (due) now += (now.length() ? ", and " : "") + r.text;
-    else if (missed) late += (late.length() ? ", and " : "") + r.text + " (" + clock12(r.h, r.m) + ")";
-    if ((due && r.day != 1) || missed) remDel(i); else i++;
+    Reminder r = rems[i];
+    int d = dueNow(r.day, r.h * 60 + r.m, c);
+    if (d > 0) add(r.ring ? ring : now, r.text);
+    else if (d < 0) add(late, r.text + " (" + clock12(r.h, r.m) + ")");       // Mochi was off or busy then
+    if ((d > 0 && r.day != 1) || d < 0) { remDel(i); changed = true; } else i++;
   }
+  for (int i = 0; i < todoN; i++) {                      // to-dos with a time stay on the list
+    Todo& t = todos[i];
+    if (!t.day || (t.ring & 2)) continue;
+    int d = dueNow(t.day, t.h * 60 + t.m, c);
+    if (!d) continue;
+    if (t.day == 1) { t.done = false; changed = true; }  // an everyday to-do starts fresh
+    if (!t.done) { if (d > 0) add(t.ring & 1 ? ring : now, t.text); else add(late, t.text + " (" + clock12(t.h, t.m) + ")"); }
+    if (t.day != 1) { t.ring |= 2; changed = true; }
+  }
+  if (changed) saveLists();
+  if (ring.length()) { if (now.length()) add(ring, now); startAlarm(ring); return; }
   if (!now.length() && !late.length()) return;
-  saveLists();
   String all = now + (now.length() && late.length() ? ". And earlier: " : "") + late;
   showMessage(now.length() ? "reminder" : "you missed this one", all, false, S_REMIND, 3, SND_REMIND);
   if (now.length()) speakSoon("[excited] Psst" + (ownerName.length() ? ", " + ownerName : String("")) + "! You asked me to remind you... " + now + "!");
 }
 
 void minuteChecks(const Clock& c) {
+  remindersDue(c);
   if (alarmOn && c.h == alarmH && c.mi == alarmM && !alarmRinging) startAlarm();
 
-  remindersDue(c);
   bool day = c.h >= 9 && c.h < 21;
   if (waterOn && day && millis() - lastWater > 90UL * 60000UL) {
     lastWater = millis();
@@ -1365,7 +1406,7 @@ void drawFace(uint32_t now) {
     tLookX = (bx - W / 2) * 0.25f; tLookY = -10;
   }
   if (p.fx & FX_FOOD) say("feed me?", 600);
-  if (alarmRinging) say("wake up!", 600);
+  if (alarmRinging) say(alarmText.length() ? alarmText : String("wake up!"), 600);
 
   drawListening(now, cy);
   drawTimerPill(now);
@@ -2182,7 +2223,7 @@ void drawTodo() {
     todoPage = 0;
     cv.setTextColor(C_DIM);
     cv.drawCentreString("Nothing here yet.", W / 2, 100);
-    cv.drawCentreString(chatCan() ? "Say: add milk to my list" : "Add to-dos from the Mochi app.", W / 2, 122);
+    cv.drawCentreString(chatCan() ? "Say: add milk to my list at 6 pm" : "Add to-dos from the Mochi app.", W / 2, 122);
     return;
   }
   int pages = (todoN + 5) / 6;
@@ -2195,7 +2236,10 @@ void drawTodo() {
     if (todos[i].done) cv.fillRoundRect(23, y + 9, 9, 9, 2, C_EYE);
     cv.setTextColor(todos[i].done ? C_DIM : C_INK);
     cv.setFont(&fonts::Font2);
-    cv.drawString(fitText(todos[i].text, W - 66).c_str(), 44, y + 5);
+    String at = todoWhen(todos[i], true);
+    int aw = at.length() ? cv.textWidth(at.c_str()) + 14 : 0;
+    cv.drawString(fitText(todos[i].text, W - 66 - aw).c_str(), 44, y + 5);
+    if (aw) { cv.setTextColor(todos[i].done || (todos[i].ring & 2) ? C_DIM : C_EYE); cv.drawRightString(at.c_str(), W - 20, y + 5); }
   }
 }
 void todoTouch(const m5::touch_detail_t& t) {
@@ -2569,17 +2613,19 @@ const char APP_HTML[] PROGMEM =
   " <div class=\"card\"><h2>Timer</h2><div class=\"row\"><input id=\"tmin\" type=\"number\" min=\"1\" max=\"180\" value=\"10\" style=\"width:90px\"><small>minutes</small>\n"
   "  <button class=\"pri\" onclick=\"api('timer?min='+v('tmin'))\">Start</button><button onclick=\"api('timer?cancel=1')\">Cancel</button></div>\n"
   "  <div class=\"row\" style=\"margin-top:10px\"><button onclick=\"api('focus')\">Focus 25 + break 5</button></div><small id=\"tleft\"></small></div>\n"
-  " <div class=\"card\"><h2>Alarm</h2><div class=\"row\"><input id=\"al\" type=\"time\" value=\"07:00\">\n"
+  " <div class=\"card\"><h2>Wake-up alarm</h2><div class=\"row\"><input id=\"al\" type=\"time\" value=\"07:00\">\n"
   "  <button class=\"pri\" onclick=\"setAlarm(1)\">Set</button><button onclick=\"setAlarm(0)\">Turn off</button></div><small id=\"alst\"></small></div>\n"
-  " <div class=\"card\"><h2>Reminders</h2><div class=\"row\"><input id=\"rt\" type=\"time\"><input id=\"rx\" type=\"text\" maxlength=\"60\" placeholder=\"Call the bank\"></div>\n"
-  "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addRem()\">Add reminder</button><button id=\"rd\" onclick=\"this.classList.toggle('on')\">Every day</button></div><ul id=\"rems\"></ul></div>\n"
+  " <div class=\"card\"><h2>Reminders and alarms</h2><div class=\"row\"><input id=\"rt\" type=\"time\"><input id=\"rx\" type=\"text\" maxlength=\"60\" placeholder=\"Call the bank\"></div>\n"
+  "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addRem()\">Add reminder</button><button id=\"rd\" onclick=\"this.classList.toggle('on')\">Every day</button><button id=\"rr\" onclick=\"this.classList.toggle('on')\">Ring like an alarm</button></div><ul id=\"rems\"></ul></div>\n"
   " <div class=\"card\"><h2>Healthy nudges</h2><div class=\"row\">\n"
   "  <button id=\"wat\" onclick=\"tog('water')\">Water every 90 min</button><button id=\"str\" onclick=\"tog('stretch')\">Stretch every 2 h</button></div>\n"
   "  <small>Only between 9 am and 9 pm.</small></div>\n"
   "</section>\n"
   "\n"
   "<section id=\"lists\" class=\"hide\">\n"
-  " <div class=\"card\"><h2>To-do</h2><div class=\"row\"><input id=\"tx\" type=\"text\" maxlength=\"60\" placeholder=\"Buy groceries\"><button class=\"pri\" onclick=\"addTodo()\">Add</button></div><ul id=\"todos\"></ul></div>\n"
+  " <div class=\"card\"><h2>To-do</h2><div class=\"row\"><input id=\"tx\" type=\"text\" maxlength=\"60\" placeholder=\"Buy groceries\"></div>\n"
+  "  <div class=\"row\" style=\"margin-top:8px\"><input id=\"tw\" type=\"datetime-local\" aria-label=\"Remind me at\"><button id=\"tr\" onclick=\"this.classList.toggle('on')\">Ring like an alarm</button></div>\n"
+  "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" id=\"ta\" onclick=\"addTodo()\">Add</button><button id=\"tc\" class=\"hide\" onclick=\"editTodo(-1)\">Cancel</button><small>The time is optional. Mochi reminds you then.</small></div><ul id=\"todos\"></ul></div>\n"
   " <div class=\"card\"><h2>Birthdays</h2><div class=\"row\"><input id=\"bn\" type=\"text\" maxlength=\"20\" placeholder=\"Name\"><input id=\"bd\" type=\"date\"></div>\n"
   "  <div class=\"row\" style=\"margin-top:8px\"><button class=\"pri\" onclick=\"addBday()\">Add birthday</button></div><ul id=\"bdays\"></ul>\n"
   "  <small>Mochi tells you the day before at 10 am and celebrates on the day.</small></div>\n"
@@ -2601,6 +2647,7 @@ const char APP_HTML[] PROGMEM =
   " <div class=\"card\"><h2>What Mochi calls you</h2><div class=\"row\"><input id=\"own\" type=\"text\" maxlength=\"24\" placeholder=\"Your name\"><button class=\"pri\" onclick=\"mem('name='+encodeURIComponent(v('own').trim()))\">Save</button></div></div>\n"
   " <div class=\"card\"><h2>What Mochi remembers</h2><div class=\"row\"><input id=\"nx\" type=\"text\" maxlength=\"120\" placeholder=\"My sister is called Mia\"><button class=\"pri\" onclick=\"addNote()\">Add</button></div>\n"
   "  <ul id=\"nlist\"></ul><small id=\"nst\"></small></div>\n"
+  " <div class=\"card\"><h2>Night study</h2><small id=\"sst\"></small><div class=\"row\" style=\"margin-top:10px\"><button id=\"so\" onclick=\"mem('study='+(N.study.on?0:1))\">Ask me every evening</button><input id=\"sat\" type=\"time\" onchange=\"mem('sat='+v('sat'))\"></div><ul id=\"slog\"></ul></div>\n"
   " <div class=\"card\"><h2>Talking</h2><div class=\"row\"><button id=\"kl\" onclick=\"mem('keep='+(N.keep?0:1))\">Keep listening after a reply</button><button id=\"br\" onclick=\"mem('brief='+(N.brief?0:1))\">Morning brief</button></div></div>\n"
   "</section>\n"
   "\n"
@@ -2639,8 +2686,10 @@ const char APP_HTML[] PROGMEM =
   "$('shapes').append(...SHAPES.map((s,i)=>{const b=el('button',s);b.dataset.i=i;b.onclick=()=>api('set?shape='+i);return b}));\n"
   "function setCol(c){api('set?color='+c.replace('#',''))}\n"
   "function setAlarm(on){const [h,m]=v('al').split(':');api('alarm?on='+on+'&h='+(+h)+'&m='+(+m))}\n"
-  "function addRem(){const t=v('rt');if(!t||!v('rx').trim())return;const [h,m]=t.split(':');api('rem?h='+(+h)+'&m='+(+m)+'&daily='+($('rd').classList.contains('on')?1:0)+'&t='+encodeURIComponent(v('rx')));$('rx').value='';$('rd').classList.remove('on')}\n"
-  "function addTodo(){if(!v('tx').trim())return;api('todo?add='+encodeURIComponent(v('tx')));$('tx').value=''}\n"
+  "function addRem(){const t=v('rt');if(!t||!v('rx').trim())return;const [h,m]=t.split(':');api('rem?h='+(+h)+'&m='+(+m)+'&daily='+($('rd').classList.contains('on')?1:0)+'&ring='+($('rr').classList.contains('on')?1:0)+'&t='+encodeURIComponent(v('rx')));$('rx').value='';$('rd').classList.remove('on');$('rr').classList.remove('on')}\n"
+  "let TE=-1;\n"
+  "function editTodo(i){TE=i;const t=i<0?{t:'',at:'',r:0}:S.todos[i];$('tx').value=t.t;$('tw').value=(t.at||'').startsWith('daily')?'':t.at||'';$('tr').classList.toggle('on',!!t.r);$('ta').textContent=i<0?'Add':'Save';$('tc').classList.toggle('hide',i<0);if(i>=0)$('tx').focus()}\n"
+  "async function addTodo(){if(!v('tx').trim())return;const e=TE,d=e>=0&&(S.todos[e].at||'').startsWith('daily')&&!v('tw');await api('todo?'+(e>=0?'edit='+e+'&':'')+'add='+encodeURIComponent(v('tx'))+(v('tw')||(e>=0&&!d)?'&when='+encodeURIComponent(v('tw'))+'&ring='+($('tr').classList.contains('on')?1:0):''));editTodo(-1)}\n"
   "function addBday(){const d=v('bd');if(!d||!v('bn').trim())return;const p=d.split('-');api('bday?n='+encodeURIComponent(v('bn'))+'&m='+(+p[1])+'&d='+(+p[2]));$('bn').value=''}\n"
   "function tog(w){api('set?'+w+'='+(S[w]?0:1))}\n"
   "function sendMsg(){if(!v('mt').trim())return;api('msg?t='+encodeURIComponent(v('mt')));$('mt').value='';$('ms').textContent='Sent!';setTimeout(()=>$('ms').textContent='',2500)}\n"
@@ -2649,6 +2698,8 @@ const char APP_HTML[] PROGMEM =
   "async function get(p){try{const r=await fetch('/api/'+p);return await r.json()}catch(e){$('st').textContent='Mochi is not reachable';return null}}\n"
   "async function mem(p){const j=await get('notes?'+(p||''));if(!j)return;N=j;if(document.activeElement!==$('own'))$('own').value=N.name;\n"
   " $('kl').classList.toggle('on',!!N.keep);$('br').classList.toggle('on',!!N.brief);\n"
+  " const T=N.study;$('so').classList.toggle('on',!!T.on);if(document.activeElement!==$('sat'))$('sat').value=T.at;$('sst').textContent=T.streak?T.streak+(T.streak==1?' night':' nights')+' in a row':'Mochi asks how it went and keeps count.';\n"
+  " $('slog').replaceChildren(...T.log.map(x=>{const li=el('li');li.append(el('span',x.d+'  '+(x.y?'Studied':'Rested')+(x.t?': '+x.t:'')));return li}));\n"
   " $('nst').textContent=N.notes.length+' of '+N.max+'. Kept '+(N.card?'on the SD card':'inside the cube')+' as plain text, and sent to Groq when you chat.';\n"
   " $('nlist').replaceChildren(...N.notes.map((t,i)=>{const li=el('li');const x=el('button','Forget','x');x.onclick=()=>mem('del='+i);li.append(el('span',t),x);return li}))}\n"
   "function loadNotes(){mem('')}\n"
@@ -2686,9 +2737,9 @@ const char APP_HTML[] PROGMEM =
   " document.querySelectorAll('.sw').forEach(b=>b.classList.toggle('on',b.dataset.c.toLowerCase()==('#'+S.color).toLowerCase()));\n"
   " document.querySelectorAll('#faces button').forEach(b=>b.classList.toggle('on',+b.dataset.i===S.face));\n"
   " document.querySelectorAll('#shapes button').forEach(b=>b.classList.toggle('on',+b.dataset.i===S.shape));\n"
-  " $('todos').replaceChildren(...S.todos.map((t,i)=>{const li=el('li',null,t.d?'done':'');const c=el('button',t.d?'Undo':'Done','x');c.onclick=()=>api('todo?tog='+i);const x=el('button','Remove','x');x.onclick=()=>api('todo?del='+i);li.append(el('span',t.t),c,x);return li}));\n"
+  " $('todos').replaceChildren(...S.todos.map((t,i)=>{const li=el('li',null,t.d?'done':'');const c=el('button',t.d?'Undo':'Done','x');c.onclick=()=>api('todo?tog='+i);const x=el('button','Remove','x');x.onclick=()=>{editTodo(-1);api('todo?del='+i)};const e=el('button','Edit','x');e.onclick=()=>editTodo(i);const s=el('span',t.t);if(t.w){s.append(el('br'),el('small',(t.r?'Alarm ':'Reminder ')+t.w))}li.append(s,c,e,x);return li}));\n"
   " $('bdays').replaceChildren(...S.bdays.map((b,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('bday?del='+i);li.append(el('span',b.n+'  |  '+b.d+'/'+b.m),x);return li}));\n"
-  " $('rems').replaceChildren(...S.rems.map((r,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('rem?del='+i);li.append(el('span',pad(r.h)+':'+pad(r.m)+'  '+r.t+(r.w?'  ('+r.w+')':'')),x);return li}));\n"
+  " $('rems').replaceChildren(...S.rems.map((r,i)=>{const li=el('li');const x=el('button','Remove','x');x.onclick=()=>api('rem?del='+i);li.append(el('span',pad(r.h)+':'+pad(r.m)+'  '+r.t+(r.w||r.r?'  ('+[r.r?'alarm':'',r.w].filter(x=>x).join(', ')+')':'')),x);return li}));\n"
   "}\n"
   "api('state');setInterval(()=>{if(!sending)api('state')},4000);\n"
   "</script></body></html>\n";
@@ -2701,6 +2752,7 @@ String jsonEsc(const String& s) {
   for (int i = 0; i < (int)s.length(); i++) {
     char c = s[i];
     if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (c == '\n') o += "\\n";
     else if ((uint8_t)c < 0x20) o += ' ';
     else o += c;
   }
@@ -2728,11 +2780,11 @@ void sendState() {
   for (int i = 0; i < NSTATIONS; i++) j += String(i ? "," : "") + "\"" + jsonEsc(STATIONS[i][0]) + "\"";
   j += "]";
   j += ",\"todos\":[";
-  for (int i = 0; i < todoN; i++) j += String(i ? "," : "") + "{\"t\":\"" + jsonEsc(todos[i].text) + "\",\"d\":" + (todos[i].done ? "1" : "0") + "}";
+  for (int i = 0; i < todoN; i++) j += String(i ? "," : "") + "{\"t\":\"" + jsonEsc(todos[i].text) + "\",\"d\":" + (todos[i].done ? "1" : "0") + (todos[i].day ? ",\"w\":\"" + todoWhen(todos[i], false) + "\",\"r\":" + String(todos[i].ring & 1) + ",\"at\":\"" + (todos[i].day == 1 ? "daily " : isoOf(todos[i].day) + "T") + pad2(todos[i].h) + ":" + pad2(todos[i].m) + "\"" : String("")) + "}";
   j += "],\"bdays\":[";
   for (int i = 0; i < bdayN; i++) j += String(i ? "," : "") + "{\"n\":\"" + jsonEsc(bdays[i].name) + "\",\"m\":" + String(bdays[i].m) + ",\"d\":" + String(bdays[i].d) + "}";
   j += "],\"rems\":[";
-  for (int i = 0; i < remN; i++) j += String(i ? "," : "") + "{\"h\":" + String(rems[i].h) + ",\"m\":" + String(rems[i].m) + ",\"w\":\"" + dayWord(rems[i].day) + "\",\"t\":\"" + jsonEsc(rems[i].text) + "\"}";
+  for (int i = 0; i < remN; i++) j += String(i ? "," : "") + "{\"h\":" + String(rems[i].h) + ",\"m\":" + String(rems[i].m) + ",\"w\":\"" + dayWord(rems[i].day) + "\",\"r\":" + String(rems[i].ring ? 1 : 0) + ",\"t\":\"" + jsonEsc(rems[i].text) + "\"}";
   j += "]}";
   server.send(200, "application/json", j);
 }
@@ -2791,6 +2843,8 @@ void setupServer() {
     if (server.hasArg("del")) noteDel(server.arg("del").toInt());
     if (server.hasArg("name")) { ownerName = cleanText(server.arg("name"), 24); prefs.putString("name", ownerName); }
     if (server.hasArg("keep")) { keepListening = server.arg("keep") == "1"; prefs.putBool("keep", keepListening); }
+    if (server.hasArg("study")) { studyOn = server.arg("study") == "1"; if (!studyOn) studyNext = 0; studySave(); }
+    if (server.hasArg("sat")) { uint8_t h, m; uint32_t day; if (parseWhen(server.arg("sat"), h, m, day)) { studyH = h; studyM = m; studyOn = true; studySave(); } }
     if (server.hasArg("brief")) { briefOn = server.arg("brief") == "1"; prefs.putBool("brief", briefOn); }
     server.send(200, "application/json", notesJson());
   });
@@ -2873,7 +2927,12 @@ void setupServer() {
     sendState();
   });
   server.on("/api/todo", []() {
-    if (server.hasArg("add") && todoAdd(server.arg("add"))) { say("added to my list!", 2000); talk(SND_ADDED); }
+    int at = server.hasArg("edit") ? (int)server.arg("edit").toInt() : -1;
+    if (server.hasArg("add")) {
+      if (at >= 0 && at < todoN) { String t = cleanText(server.arg("add"), TODO_LEN); if (t.length()) todos[at].text = t; }
+      else { int k = todoAdd(server.arg("add"), &at); if (k == 1) { say("added to my list!", 2000); talk(SND_ADDED); } else if (k == 2) say("that's already there", 2500); }
+    }
+    if (server.hasArg("when") && at >= 0 && at < todoN) todoTime(at, server.arg("when"), server.arg("ring") == "1");
     if (server.hasArg("tog")) {
       int i = server.arg("tog").toInt();
       if (i >= 0 && i < todoN) { todos[i].done = !todos[i].done; if (todos[i].done) { CHIME_THEN(S_DONE, SND_DONE); goFace(); setEmo(E_EXCITED, 1500); } }
@@ -2902,7 +2961,7 @@ void setupServer() {
     if (server.hasArg("t")) {
       uint8_t h, m; uint32_t day;
       String w = pad2(constrain((int)server.arg("h").toInt(), 0, 23)) + ":" + pad2(constrain((int)server.arg("m").toInt(), 0, 59));
-      if (parseWhen(server.arg("daily") == "1" ? "daily " + w : w, h, m, day) && remAdd(server.arg("t"), h, m, day)) say("I'll remind you!", 2000);
+      if (parseWhen(server.arg("daily") == "1" ? "daily " + w : w, h, m, day) && remAdd(server.arg("t"), h, m, day, server.arg("ring") == "1")) say("I'll remind you!", 2000);
     }
     if (server.hasArg("del")) {
       int i = server.arg("del").toInt();
@@ -2979,7 +3038,7 @@ String briefLine(const Clock& c) {
   String s = "[cheerful] Good morning" + (ownerName.length() ? ", " + ownerName : String("")) + "! It's " + weekday(c) + ".";
   if (tempC > -50) s += " " + String((int)roundf(tempC)) + " degrees outside" + (rainy() ? ", and rainy! Umbrella!" : ".");
   String l = ""; int open = 0, said = 0;
-  for (int i = 0; i < todoN; i++) if (!todos[i].done) { open++; if (said < 3 && s.length() + l.length() + todos[i].text.length() < 130) { l += (said ? ", " : "") + todos[i].text; said++; } }
+  for (int i = 0; i < todoN; i++) if (!todos[i].done) { open++; if (said < 3 && s.length() + l.length() + todos[i].text.length() < 130) { l += (said ? ", " : "") + todos[i].text; if (todos[i].day == 1 || todos[i].day == dayKey(c.y, c.mo, c.d)) l += " at " + clock12(todos[i].h, todos[i].m); said++; } }
   if (open) s += " " + String(open) + (open == 1 ? " thing" : " things") + " to do" + (l.length() ? ": " + l : String("")) + (open > said && said ? "..." : ".");
   int best = -1;
   for (int i = 0; i < remN; i++) {
@@ -3102,6 +3161,7 @@ void setup() {
   randomSeed(esp_random());
   cardMount();
   notesLoad();
+  studyLoad();
   wifiStart();
   voiceInit();                                         // loads the speech models in the background
 
@@ -3125,6 +3185,8 @@ void setup() {
 //   get <link to an .mp3>    download a song to the card (remove <name> takes one away)
 //   note a | b | c / notes / forget a     things Mochi remembers
 //   lists / brief            to-dos and reminders, the morning brief
+//   study 22:00 / off / now  the evening study check-in (unstudy takes back the last entry)
+//   look news / look web     answer live questions from headlines only, or with web search first
 //   tls small / tls big      where secure connections keep their buffers
 void serialTick() {
   static String line;
@@ -3146,12 +3208,20 @@ void serialTick() {
     else if (line.startsWith("remove ")) { int i = findByName(line.substring(7), songN, songName); musicQuiet(); Serial.println(i >= 0 && songDelete(i) ? "[card] removed" : "[card] not removed"); }
     else if (line == "music") Serial.printf("[music] %s: %s, %u frames played, loudness %.2f, carries on from %u\n", musicOn ? "on" : "off", musicName(musicStation).c_str(), (unsigned)musOut.getFrames(), (float)musicLevel, (unsigned)songAt.load());
     else if (line.startsWith("forget ")) { int i = noteFind(line.substring(7)); Serial.printf("[memory] %s\n", i < 0 ? "not found" : ("forgot: " + notes[i]).c_str()); noteDel(i); }
+    else if (line.startsWith("study")) {                         // study 22:00 / study off / study now / study
+      uint8_t h, m; uint32_t day; String w = line.substring(5); w.trim();
+      if (w == "off") { studyOn = false; studySave(); } else if (w == "now") { studyOn = true; studyAsked = 0; studyTries = 0; studyNext = minuteNow(nowClock()); }
+      else if (parseWhen(w, h, m, day)) { studyOn = true; studyH = h; studyM = m; studySave(); }
+      Serial.printf("[study] %s\n", studyJson(nowClock()).c_str());
+    }
+    else if (line == "unstudy") { if (nightN) nightN--; studyAsked = 0; studySave(); Serial.printf("[study] %s\n", studyJson(nowClock()).c_str()); }
+    else if (line == "look news" || line == "look web") { lookWeb = line == "look web"; Serial.printf("[look] web search %s\n", lookWeb ? "first" : "off"); }
     else if (line == "next") musicStep(1);
     else if (line == "stop") { resumeWhat = -1; musicStop(); }
     else if (line == "brief") Serial.println(chatSpeak(briefLine(nowClock())) ? briefLine(nowClock()).c_str() : "[chat] busy");
     else if (line == "lists") {
-      for (int i = 0; i < todoN; i++) Serial.printf("  [%c] %s\n", todos[i].done ? 'x' : ' ', todos[i].text.c_str());
-      for (int i = 0; i < remN; i++) Serial.printf("  %s %s: %s\n", dayWord(rems[i].day).c_str(), clock12(rems[i].h, rems[i].m).c_str(), rems[i].text.c_str());
+      for (int i = 0; i < todoN; i++) Serial.printf("  [%c] %s  %s\n", todos[i].done ? 'x' : ' ', todos[i].text.c_str(), todoWhen(todos[i], false).c_str());
+      for (int i = 0; i < remN; i++) Serial.printf("  %s%s %s: %s\n", rems[i].ring ? "ALARM " : "", dayWord(rems[i].day).c_str(), clock12(rems[i].h, rems[i].m).c_str(), rems[i].text.c_str());
     }
     else if (line == "tls small" || line == "tls big") { if (!chatTaskRunning && !keyBusy) tlsBig = line == "tls big"; Serial.printf("[net] tls %s\n", tlsBig ? "big" : "small"); }
     else if (line.startsWith("say ")) {
@@ -3204,7 +3274,7 @@ void loop() {
   Clock c = nowClock();
   if (introDone && c.ok && c.mi != lastMin) { lastMin = c.mi; minuteChecks(c); }
   if (mochiTimerEnd && now >= mochiTimerEnd) timerDone();
-  if (introDone) { briefTick(now, c); speakTick(); }
+  if (introDone) { briefTick(now, c); speakTick(); studyTick(c); }
 
   // ---- alarm ringing: louder and louder ----
   if (alarmRinging) {
@@ -3213,7 +3283,7 @@ void loop() {
       uint8_t v = (uint8_t)min(220, (int)volume + (int)secs * 3);
       M5.Speaker.setVolume(max((uint8_t)40, v));
       static uint8_t ring = 0;
-      if (ring++ % 2) PLAY(S_ALARM); else CHIME_THEN(S_ALARM, SND_WAKEUP);   // chime, then "wake up! wake up!"
+      if (ring++ % 2) PLAY(S_ALARM); else if (alarmText.length()) CHIME_THEN(S_ALARM, SND_HEY); else CHIME_THEN(S_ALARM, SND_WAKEUP);   // chime, then "wake up! wake up!"
       if (secs < 1) ring = 0;
       setEmo((secs / 4) % 2 ? E_SURPRISED : E_EXCITED, 0);
       alarmNextRing = now + 2500;
